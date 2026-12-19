@@ -208,8 +208,57 @@ def normalize_bars(df: pd.DataFrame) -> pd.DataFrame:
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df.dropna(subset=["Close"])
     df["Volume"] = df["Volume"].fillna(0).astype(float)
+    if len(df) > 2 and pd.Series(df.index).diff().median() < pd.Timedelta(hours=12):
+        df = clean_intraday(df)
     if df.empty:
         raise NoDataError("no valid bars")
+    return df
+
+
+def clean_intraday(df: pd.DataFrame) -> pd.DataFrame:
+    """Repair the junk bars data feeds sometimes return, mostly in pre-market and
+    after-hours: missing or stale opens, impossible highs/lows, one-bar price spikes.
+    Regular-session bars only get missing values filled; their prices are never changed."""
+    df = df[np.isfinite(df["Close"]) & (df["Close"] > 0)].copy()
+    if len(df) < 3:
+        return df
+    mins = minutes_of(df.index)
+    ext = (mins < REG_OPEN) | (mins >= REG_CLOSE)
+    c = df["Close"].to_numpy(float)
+    step = (pd.Series(np.abs(np.diff(c, prepend=c[0])))
+            .rolling(40, min_periods=5).median().bfill().to_numpy())
+    step = np.maximum(step, c * 0.0005)
+
+    # 1. drop isolated extended-hours closes far from their neighbours
+    med = pd.Series(c).rolling(5, center=True, min_periods=3).median().to_numpy()
+    spike = ext & (np.abs(c - med) > np.maximum(8 * step, c * 0.03))
+    if spike.any():
+        df, mins, ext, step = df[~spike].copy(), mins[~spike], ext[~spike], step[~spike]
+        c = df["Close"].to_numpy(float)
+
+    o = df["Open"].to_numpy(float)
+    h = df["High"].to_numpy(float)
+    lo = df["Low"].to_numpy(float)
+    prev_c = np.r_[np.nan, c[:-1]]
+    dates = np.array(df.index.date)
+    gap = np.r_[True, (dates[1:] != dates[:-1]) | (np.diff(mins) != 5)]   # session start / data gap
+    tol = np.maximum(5 * step, c * 0.005)
+
+    # 2. missing open -> previous close; stale/garbage extended-hours open -> previous close
+    o = np.where(np.isfinite(o) & (o > 0), o, np.where(np.isfinite(prev_c), prev_c, c))
+    bad_open = ext & ~gap & np.isfinite(prev_c) & (np.abs(o - prev_c) > tol)
+    o[bad_open] = prev_c[bad_open]
+
+    # 3. highs/lows must contain the body; clip absurd extended-hours wicks
+    top, bot = np.maximum(o, c), np.minimum(o, c)
+    h = np.where(np.isfinite(h) & (h > 0), h, top)
+    lo = np.where(np.isfinite(lo) & (lo > 0), lo, bot)
+    h, lo = np.maximum(h, top), np.minimum(lo, bot)
+    wick = np.maximum(3 * step, c * 0.0025)
+    h = np.where(ext, np.minimum(h, top + wick), h)
+    lo = np.where(ext, np.maximum(lo, bot - wick), lo)
+
+    df["Open"], df["High"], df["Low"] = o, h, lo
     return df
 
 

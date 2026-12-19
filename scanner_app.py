@@ -63,7 +63,7 @@ import theme as th                                             # noqa: E402
 import updater as upd                                          # noqa: E402
 
 APP_NAME = "Stock Scanner"
-APP_VERSION = "1.3.0"                    # stamped from the git tag by the release build
+APP_VERSION = "1.3.1"                    # stamped from the git tag by the release build
 UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
 UPDATE_CHECK_HOURS = 6
 STATE_FILE = DATA_DIR / "state.json"
@@ -377,6 +377,8 @@ class CandlestickItem(pg.GraphicsObject):
         p = QPainter(self.picture)
         w = 0.35
         for x, o, h, lo, c in data:
+            if not all(np.isfinite(v) for v in (o, h, lo, c)):
+                continue
             col = GREEN if c >= o else RED
             p.setPen(pg.mkPen(col, width=1))
             p.drawLine(QPointF(x, lo), QPointF(x, h))
@@ -520,9 +522,9 @@ class ChartWidget(QWidget):
                                    pen=pg.mkPen(th.GOLD, width=1.6, style=Qt.PenStyle.DashLine))
             self.price.addItem(line)
             tag = pg.TextItem(f" Prev close ${bl.prev_close:,.2f} ", color="#2a1a10",
-                              fill=pg.mkBrush(th.GOLD), anchor=(0, 1.15))
+                              fill=pg.mkBrush(th.GOLD), anchor=(1, 1.15))
             tag.setFont(th.font(8.5, QFont.Weight.Black))
-            tag.setPos(x[0], bl.prev_close)
+            tag.setPos(x[-1], bl.prev_close)
             self.price.addItem(tag)
 
         brushes = [pg.mkBrush(111, 227, 176, 160) if cc >= oo else pg.mkBrush(255, 111, 145, 160)
@@ -530,7 +532,8 @@ class ChartWidget(QWidget):
         self.vol.addItem(pg.BarGraphItem(x=x, height=v, width=0.7, brushes=brushes, pen=pg.mkPen(None)))
 
         self.price.setXRange(-1, len(x), padding=0.01)
-        ymin, ymax = float(np.nanmin(lo)), float(np.nanmax(h))
+        ymin = float(np.nanmin(np.r_[lo, o, c]))
+        ymax = float(np.nanmax(np.r_[h, o, c]))
         if np.isfinite(bl.prev_close):
             ymin, ymax = min(ymin, bl.prev_close), max(ymax, bl.prev_close)
         pad = (ymax - ymin) * 0.05 or 0.01
