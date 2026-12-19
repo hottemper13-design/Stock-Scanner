@@ -32,6 +32,10 @@ def _data_dir() -> Path:
     return p
 
 
+_HERE = str(Path(__file__).resolve().parent)    # find stock_scanner.py / updater.py
+if _HERE not in sys.path:                         # even after the chdir below
+    sys.path.insert(0, _HERE)
+
 DATA_DIR = _data_dir()
 os.chdir(DATA_DIR)                       # engine's error log lands in the data folder
 
