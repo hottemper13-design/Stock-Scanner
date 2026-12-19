@@ -134,6 +134,28 @@ def download(info: UpdateInfo, dest_dir: Path, current_version: str, progress=No
         raise
 
 
+def clean_env() -> dict:
+    """Environment for launching another copy of this onefile exe. Without the reset,
+    PyInstaller makes the child reuse this process's temp folder, which is deleted
+    when we exit, so the new version crashes on startup."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_") and k != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def self_test(exe: Path, timeout: int = 240) -> None:
+    """Run `exe --self-test`; raise UpdateError unless it exits cleanly."""
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = subprocess.run([str(exe), "--self-test"], env=clean_env(), timeout=timeout,
+                           creationflags=flags, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise UpdateError("The new version didn't finish its startup self-test.") from None
+    if r.returncode != 0:
+        raise UpdateError(f"The new version failed its startup self-test (code {r.returncode}).")
+
+
 def apply_and_restart(new_exe: Path, extra_args=()) -> None:
     """Swap the running exe for new_exe and launch it. Caller must then quit."""
     if not is_frozen():
@@ -151,7 +173,7 @@ def apply_and_restart(new_exe: Path, extra_args=()) -> None:
     if sys.platform == "win32":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     subprocess.Popen([str(exe), *extra_args], cwd=str(exe.parent), close_fds=True,
-                     creationflags=flags)
+                     creationflags=flags, env=clean_env())
 
 
 def cleanup_old_versions() -> None:

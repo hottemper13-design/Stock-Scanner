@@ -36,6 +36,38 @@ _HERE = str(Path(__file__).resolve().parent)    # find stock_scanner.py / update
 if _HERE not in sys.path:                         # even after the chdir below
     sys.path.insert(0, _HERE)
 
+
+def _self_test():
+    """`StockScanner.exe --self-test`: import everything the app needs, exit 0 if OK.
+    Used by the release build and by the updater before it swaps in a new version."""
+    import tempfile
+    import traceback
+    report = os.path.join(tempfile.gettempdir(), "stockscanner_selftest.txt")
+    try:
+        import importlib
+        from zoneinfo import ZoneInfo
+        for mod in ("numpy", "pandas", "pandas.testing", "pandas._libs.testing", "pyqtgraph",
+                    "requests", "yfinance", "curl_cffi", "PySide6.QtCore", "PySide6.QtGui",
+                    "PySide6.QtWidgets", "stock_scanner", "theme", "updater"):
+            importlib.import_module(mod)
+        ZoneInfo("America/New_York")
+        if not os.path.isdir(sys.modules["theme"].asset_path("")):
+            raise RuntimeError("assets folder missing")
+        with open(report, "w", encoding="utf-8") as fh:
+            fh.write("OK\n")
+        os._exit(0)
+    except BaseException:  # noqa: BLE001
+        try:
+            with open(report, "w", encoding="utf-8") as fh:
+                fh.write(traceback.format_exc())
+        except OSError:
+            pass
+        os._exit(3)
+
+
+if "--self-test" in sys.argv:
+    _self_test()
+
 DATA_DIR = _data_dir()
 os.chdir(DATA_DIR)                       # engine's error log lands in the data folder
 
@@ -63,7 +95,7 @@ import theme as th                                             # noqa: E402
 import updater as upd                                          # noqa: E402
 
 APP_NAME = "Stock Scanner"
-APP_VERSION = "1.3.1"                    # stamped from the git tag by the release build
+APP_VERSION = "1.3.2"                    # stamped from the git tag by the release build
 UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
 UPDATE_CHECK_HOURS = 6
 STATE_FILE = DATA_DIR / "state.json"
@@ -92,7 +124,7 @@ DEFAULTS = {
     "MARKET_PREMARKET_UNIVERSE": 1000, "MARKET_INCLUDE_WATCHLIST": False,
     "WATCHLIST": list(eng.DEFAULT_WATCHLIST),
     "CHECK_UPDATES": True, "AUTO_INSTALL_UPDATES": True, "UPDATE_REPO": "",
-    "BANNER_TITLE": "Stock Scanner",
+    "BANNER_TITLE": "Stock Scanner", "SKIPPED_UPDATE": "",
 }
 ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADAY_CHG_PCT",
                "MIN_AVG_DAILY_VOLUME", "REQUIRE_RVOL_IN_PREMARKET", "EMA_FAST", "EMA_SLOW",
@@ -925,6 +957,15 @@ class UpdateManager(QObject):
         def go():
             try:
                 path = upd.download(info, Path(sys.executable).parent, APP_VERSION, self.progress.emit)
+                if upd.is_frozen():
+                    try:
+                        upd.self_test(path)          # never install a build that can't start
+                    except upd.UpdateError:
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                        raise
                 self.downloaded.emit(info, str(path))
             except Exception as exc:  # noqa: BLE001
                 self.failed.emit(str(exc))
@@ -1387,6 +1428,8 @@ class MainWindow(QMainWindow):
             if manual:
                 QMessageBox.warning(self, APP_NAME, f"Couldn't check for updates:\n{error}")
             return
+        if info is not None and not manual and info.version == self.settings.get("SKIPPED_UPDATE"):
+            return                                            # this build already failed its self-test
         if info is None or not upd.is_newer(info.version, APP_VERSION):
             if manual:
                 QMessageBox.information(self, APP_NAME, f"You're on the latest version (v{APP_VERSION}).")
@@ -1432,7 +1475,13 @@ class MainWindow(QMainWindow):
     def on_update_failed(self, msg):
         self.downloading = False
         self.install_when_ready = False
-        eng.log.warning("update download failed: %s", msg)
+        eng.log.warning("update failed: %s", msg)
+        if "self-test" in msg and self.update_info:
+            self.settings["SKIPPED_UPDATE"] = self.update_info.version
+            save_settings(self.settings)
+            self.update_btn.setText(f"v{self.update_info.version} failed its safety check - "
+                                    f"staying on v{APP_VERSION}")
+            return
         self.update_btn.setText("Update download failed - will retry later (click to retry now)")
 
     def on_update_button(self):

@@ -85,6 +85,20 @@ jobs:
           --exclude-module pyqtgraph.opengl --exclude-module OpenGL
           scanner_app.py
 
+      - name: Self-test the packaged exe
+        if: steps.ver.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
+          $report = Join-Path $env:TEMP "stockscanner_selftest.txt"
+          Remove-Item $report -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist\StockScanner.exe" -ArgumentList "--self-test" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "Packaged exe self-test timed out" }
+          if (Test-Path $report) { Get-Content $report } else { Write-Host "(no self-test report written)" }
+          if ($p.ExitCode -ne 0) { throw "Packaged exe failed its self-test (exit code $($p.ExitCode))" }
+          Write-Host "Packaged exe self-test passed"
+
       - name: Checksum
         if: steps.ver.outputs.build == 'true'
         shell: pwsh
