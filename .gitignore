@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+scanner_errors.log
+settings.json
+alert_history.csv
+state.json
+*.part

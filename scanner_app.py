@@ -1,0 +1,1581 @@
+#!/usr/bin/env python3
+# =============================================================================
+#  scanner_app.py  -  Stock Scanner desktop app (Windows)
+# -----------------------------------------------------------------------------
+#  Uses stock_scanner.py (same folder) as its scanning engine.
+#
+#  RUN FROM SOURCE:   pip install -r requirements.txt
+#                     python scanner_app.py
+#  BUILD AN .EXE:     double-click build_exe.bat
+#
+#  Settings, watchlist, alert history and error log are stored in:
+#      %APPDATA%\StockScanner\
+# =============================================================================
+
+import csv
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
+
+
+def _data_dir() -> Path:
+    base = os.getenv("APPDATA") or str(Path.home())
+    p = Path(base) / "StockScanner"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+DATA_DIR = _data_dir()
+os.chdir(DATA_DIR)                       # engine's error log lands in the data folder
+
+import json                                                    # noqa: E402
+
+import numpy as np                                             # noqa: E402
+import pyqtgraph as pg                                         # noqa: E402
+import requests                                                # noqa: E402
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF,  # noqa: E402
+                            QRectF, QSettings, QSortFilterProxyModel, Qt, QThread,
+                            QTimer, QUrl, Signal, Slot)
+from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QIcon,  # noqa: E402
+                           QPainter, QPainterPath, QPalette, QPen, QPicture, QPixmap)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # noqa: E402
+                               QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                               QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
+                               QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
+                               QMessageBox, QPushButton, QSpinBox, QSplitter,
+                               QStatusBar, QSystemTrayIcon, QTableView, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout,
+                               QWidget)
+
+import stock_scanner as eng                                    # noqa: E402
+import updater as upd                                          # noqa: E402
+
+APP_NAME = "Stock Scanner"
+APP_VERSION = "1.2.0"                    # stamped from the git tag by the release build
+UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
+UPDATE_CHECK_HOURS = 6
+STATE_FILE = DATA_DIR / "state.json"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+HISTORY_FILE = DATA_DIR / "alert_history.csv"
+HISTORY_FIELDS = ["time_et", "session", "ticker", "bias", "score", "price", "pct_chg",
+                  "gap_pct", "rvol", "vwap_diff_pct", "rsi", "flags"]
+
+# =============================================================================
+#  SETTINGS
+# =============================================================================
+DEFAULTS = {
+    "MIN_PRICE": 2.0, "MAX_PRICE": 1000.0, "MIN_RVOL": 1.5, "MIN_GAP_PCT": 3.0,
+    "MIN_INTRADAY_CHG_PCT": 2.5, "MIN_AVG_DAILY_VOLUME": 1_000_000,
+    "REQUIRE_RVOL_IN_PREMARKET": False,
+    "EMA_FAST": 9, "EMA_SLOW": 21, "RSI_PERIOD": 14, "RSI_OVERBOUGHT": 70, "RSI_OVERSOLD": 30,
+    "RSI_LONG_LO": 55, "RSI_LONG_HI": 70, "RSI_SHORT_LO": 30, "RSI_SHORT_HI": 45,
+    "ORB_MINUTES": 15, "ALERT_SCORE": 8,
+    "REFRESH_SECONDS": 60, "PROVIDER": "yfinance",
+    "ALPACA_API_KEY": "", "ALPACA_API_SECRET": "", "POLYGON_API_KEY": "",
+    "SOUND": True, "DESKTOP_POPUPS": True,
+    "NTFY_ENABLED": False, "NTFY_SERVER": "https://ntfy.sh", "NTFY_TOPIC": "",
+    "PUSH_COOLDOWN_MIN": 30, "PUSH_PRE": True, "PUSH_OPEN": True, "PUSH_AFTER": False,
+    "MINIMIZE_TO_TRAY": False, "SHOW_FAILED": False,
+    "UNIVERSE": "market", "MARKET_TOP_N": 80, "MARKET_MIN_DAY_VOLUME": 500_000,
+    "MARKET_PREMARKET_UNIVERSE": 1000, "MARKET_INCLUDE_WATCHLIST": False,
+    "WATCHLIST": list(eng.DEFAULT_WATCHLIST),
+    "CHECK_UPDATES": True, "AUTO_INSTALL_UPDATES": True, "UPDATE_REPO": "",
+}
+ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADAY_CHG_PCT",
+               "MIN_AVG_DAILY_VOLUME", "REQUIRE_RVOL_IN_PREMARKET", "EMA_FAST", "EMA_SLOW",
+               "RSI_PERIOD", "RSI_OVERBOUGHT", "RSI_OVERSOLD", "ORB_MINUTES", "ALERT_SCORE",
+               "ALPACA_API_KEY", "ALPACA_API_SECRET", "POLYGON_API_KEY",
+               "MARKET_TOP_N", "MARKET_MIN_DAY_VOLUME", "MARKET_PREMARKET_UNIVERSE"]
+
+
+def load_settings() -> dict:
+    s = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        for k, v in saved.items():
+            if k in s:
+                s[k] = v
+    except (OSError, ValueError):
+        pass
+    if not s["NTFY_TOPIC"]:
+        s["NTFY_TOPIC"] = "scanner-" + secrets.token_hex(5)   # private-ish random topic
+    if not s["WATCHLIST"]:
+        s["WATCHLIST"] = list(eng.DEFAULT_WATCHLIST)
+    save_settings(s)
+    return s
+
+
+def save_settings(s: dict):
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(s, fh, indent=2)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def apply_to_engine(s: dict):
+    for k in ENGINE_KEYS:
+        setattr(eng, k, s[k])
+    eng.RSI_LONG_SWEET = (s["RSI_LONG_LO"], s["RSI_LONG_HI"])
+    eng.RSI_SHORT_SWEET = (s["RSI_SHORT_LO"], s["RSI_SHORT_HI"])
+
+
+# =============================================================================
+#  ENGINE GLUE
+# =============================================================================
+class CachingProvider(eng.DataProvider):
+    """Wraps any engine provider and keeps the latest intraday bars for charting."""
+
+    def __init__(self, inner: eng.DataProvider):
+        self.inner = inner
+        self.name = inner.name
+        self.max_workers = inner.max_workers
+        self.cache = {}
+        self.lock = threading.Lock()
+
+    def intraday(self, ticker, calendar_days):
+        df = self.inner.intraday(ticker, calendar_days)
+        with self.lock:
+            self.cache[ticker] = df
+        return df
+
+    def daily(self, ticker, calendar_days):
+        return self.inner.daily(ticker, calendar_days)
+
+    def bars(self, ticker):
+        with self.lock:
+            return self.cache.get(ticker)
+
+
+class ScanWorker(QObject):
+    finished = Signal(list, dict)
+    failed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.scanner = None
+        self.universe = "market"
+        self.watchlist = []
+        self.include_watchlist = False
+
+    def _discover(self):
+        """Pick this scan's tickers. Returns (names, note)."""
+        if self.universe != "market":
+            self.scanner.tickers = list(self.watchlist)
+            return {}, f"Watchlist: {len(self.watchlist)} tickers"
+        try:
+            cands, info = eng.discover_market(eng.market_session(datetime.now(eng.ET)))
+        except Exception as exc:  # noqa: BLE001
+            eng.log.exception("market discovery failed: %s", exc)
+            self.scanner.tickers = list(self.watchlist)
+            return {}, f"Market screener unavailable ({type(exc).__name__}) - scanning your watchlist instead"
+        tickers = [c.ticker for c in cands]
+        if self.include_watchlist:
+            tickers += self.watchlist
+        self.scanner.tickers = list(dict.fromkeys(tickers))
+        names = {c.ticker: c.name for c in cands}
+        return names, (f"Entire market: {info['found']} movers found via {info['source']} - "
+                       f"top {len(cands)} analyzed")
+
+    @Slot()
+    def run(self):
+        try:
+            names, note = self._discover()
+            results, stats = self.scanner.scan()
+            stats["names"], stats["universe_note"] = names, note
+            self.finished.emit(results, stats)
+        except Exception as exc:  # noqa: BLE001
+            eng.log.exception("scan failed: %s", exc)
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+def send_push(server: str, topic: str, title: str, body: str, tags: str = "chart_with_upwards_trend",
+              priority: str = "high", blocking: bool = False):
+    """Send an ntfy push notification. Returns (ok, message) when blocking."""
+    def go():
+        try:
+            r = requests.post(f"{server.rstrip('/')}/{topic}", data=body.encode("utf-8"),
+                              headers={"Title": title.encode("latin-1", "replace").decode("latin-1"),
+                                       "Priority": priority, "Tags": tags},
+                              timeout=10)
+            r.raise_for_status()
+            return True, "sent"
+        except Exception as exc:  # noqa: BLE001
+            eng.log.warning("push failed: %s", exc)
+            return False, str(exc)
+    if blocking:
+        return go()
+    threading.Thread(target=go, daemon=True).start()
+    return True, "queued"
+
+
+def play_alert_sound():
+    try:
+        import winsound
+        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+    except Exception:  # noqa: BLE001
+        QApplication.beep()
+
+
+def fmt_pct(v):
+    return "n/a" if v is None else f"{v:+.2f}%"
+
+
+def result_flags(r) -> str:
+    return ", ".join(r.flags) if r.passed else ", ".join(r.flags + [f"fails: {'/'.join(r.fail_reasons)}"])
+
+
+# =============================================================================
+#  LOOK & FEEL
+# =============================================================================
+GREEN, RED = QColor("#22c55e"), QColor("#ef4444")
+YELLOW, DIM, TEXT = QColor("#facc15"), QColor("#6b7280"), QColor("#e5e7eb")
+ALERT_LONG_BG, ALERT_SHORT_BG = QColor("#166534"), QColor("#991b1b")
+SESSION_COLORS = {"PRE-MARKET": "#ca8a04", "MARKET OPEN": "#16a34a",
+                  "AFTER-HOURS": "#9333ea", "CLOSED": "#dc2626"}
+
+
+def dark_palette(app: QApplication):
+    app.setStyle("Fusion")
+    p = QPalette()
+    base, alt, win = QColor("#111827"), QColor("#1f2937"), QColor("#0b1220")
+    p.setColor(QPalette.ColorRole.Window, win)
+    p.setColor(QPalette.ColorRole.WindowText, TEXT)
+    p.setColor(QPalette.ColorRole.Base, base)
+    p.setColor(QPalette.ColorRole.AlternateBase, alt)
+    p.setColor(QPalette.ColorRole.ToolTipBase, alt)
+    p.setColor(QPalette.ColorRole.ToolTipText, TEXT)
+    p.setColor(QPalette.ColorRole.Text, TEXT)
+    p.setColor(QPalette.ColorRole.Button, alt)
+    p.setColor(QPalette.ColorRole.ButtonText, TEXT)
+    p.setColor(QPalette.ColorRole.Highlight, QColor("#2563eb"))
+    p.setColor(QPalette.ColorRole.HighlightedText, QColor("white"))
+    p.setColor(QPalette.ColorRole.PlaceholderText, DIM)
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, DIM)
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, DIM)
+    app.setPalette(p)
+    app.setStyleSheet("""
+        QToolBar { background:#0f172a; border:0; spacing:6px; padding:4px; }
+        QToolButton { padding:5px 10px; border-radius:4px; }
+        QToolButton:hover { background:#1e293b; }
+        QHeaderView::section { background:#1e293b; color:#e5e7eb; padding:5px; border:0;
+                               border-right:1px solid #0b1220; font-weight:bold; }
+        QTableView { gridline-color:#1f2937; selection-background-color:#1d4ed8; }
+        QStatusBar { background:#0f172a; }
+        QTabWidget::pane { border:1px solid #1f2937; }
+        QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { padding:3px; }
+    """)
+
+
+def make_icon(size: int = 64) -> QIcon:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(size / 64, size / 64)
+    p.setBrush(QColor("#0f172a"))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(2, 2, 60, 60, 12, 12)
+    for x, top, bot, col in ((14, 30, 48, RED), (26, 22, 40, GREEN), (38, 14, 32, GREEN)):
+        p.setBrush(col)
+        p.drawRect(x, top, 8, bot - top)
+    pen = QPen(YELLOW, 4)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    path = QPainterPath(QPointF(10, 50))
+    path.lineTo(24, 38)
+    path.lineTo(36, 42)
+    path.lineTo(54, 16)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.end()
+    return QIcon(pm)
+
+
+# =============================================================================
+#  RESULTS TABLE MODEL
+# =============================================================================
+COLS = ["Rank", "Ticker", "Price", "% Chg", "Gap %", "Volume", "RVOL", "VWAP Diff", "RSI",
+        "Setup / Catalyst Flag", "Score", "Bias"]
+NUMERIC_COLS = {0, 2, 3, 4, 5, 6, 7, 8, 10}
+C_RANK, C_TICK, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_VWAP, C_RSI, C_FLAG, C_SCORE, C_BIAS = range(12)
+
+
+def fmt_volume(v):
+    if v is None:
+        return "n/a"
+    for div, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if v >= div:
+            return f"{v / div:.2f}{suf}"
+    return f"{v:.0f}"
+
+
+class ResultsModel(QAbstractTableModel):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.new_alerts = set()
+        self.alert_score = 8
+        self.names = {}
+
+    def set_rows(self, rows, new_alerts, alert_score, names=None):
+        self.beginResetModel()
+        self.rows, self.new_alerts, self.alert_score = rows, new_alerts, alert_score
+        self.names = names or {}
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(COLS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return COLS[section]
+        return None
+
+    def _raw(self, rank, r, c):
+        return [rank, r.ticker, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.vwap_diff, r.rsi,
+                result_flags(r), r.score, r.bias][c]
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        rank, r = self.rows[index.row()]
+        c = index.column()
+        is_new = (r.ticker, r.bias) in self.new_alerts
+        v = self._raw(rank, r, c)
+
+        if role == Qt.ItemDataRole.DisplayRole:
+            if c == C_TICK:
+                return r.ticker + ("  \u2605" if is_new else "")
+            if v is None:
+                return "n/a"
+            if c == C_PRICE:
+                return f"{v:,.2f}"
+            if c in (C_CHG, C_GAP, C_VWAP):
+                return fmt_pct(v)
+            if c == C_VOL:
+                return fmt_volume(v)
+            if c == C_RVOL:
+                return f"{v:.2f}x"
+            if c == C_RSI:
+                return f"{v:.0f}"
+            return str(v)
+        if role == Qt.ItemDataRole.UserRole:                       # sort key
+            if c in NUMERIC_COLS:
+                return float("-inf") if v is None else float(v)
+            return str(v)
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            if c in NUMERIC_COLS:
+                return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if c == C_BIAS:
+                return int(Qt.AlignmentFlag.AlignCenter)
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.BackgroundRole and is_new:
+            return QBrush(ALERT_LONG_BG if r.bias == "LONG" else ALERT_SHORT_BG)
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if is_new:
+                return QBrush(QColor("white"))
+            if not r.passed:
+                return QBrush(DIM)
+            if c in (C_CHG, C_GAP, C_VWAP) and v is not None:
+                return QBrush(GREEN if v > 0 else RED if v < 0 else TEXT)
+            if c == C_RVOL and v is not None and v >= 2.5:
+                return QBrush(YELLOW)
+            if c == C_RSI and v is not None:
+                return QBrush(RED if v > eng.RSI_OVERBOUGHT else GREEN if v < eng.RSI_OVERSOLD else TEXT)
+            if c == C_SCORE:
+                return QBrush(GREEN if v >= self.alert_score else YELLOW if v >= 6 else TEXT if v >= 4 else DIM)
+            if c == C_BIAS:
+                return QBrush(GREEN if v == "LONG" else RED)
+            return QBrush(TEXT)
+        if role == Qt.ItemDataRole.FontRole:
+            if is_new or c in (C_TICK, C_BIAS) or (c == C_SCORE and r.score >= self.alert_score):
+                f = QFont()
+                f.setBold(True)
+                return f
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if c == C_FLAG:
+                return result_flags(r)
+            if c == C_TICK:
+                return self.names.get(r.ticker, r.ticker)
+        return None
+
+
+# =============================================================================
+#  CHART
+# =============================================================================
+class CandlestickItem(pg.GraphicsObject):
+    def __init__(self, data):
+        super().__init__()
+        self.data = data
+        self.picture = QPicture()
+        p = QPainter(self.picture)
+        w = 0.35
+        for x, o, h, lo, c in data:
+            col = GREEN if c >= o else RED
+            p.setPen(pg.mkPen(col, width=1))
+            p.drawLine(QPointF(x, lo), QPointF(x, h))
+            p.setBrush(pg.mkBrush(col))
+            top, bot = max(o, c), min(o, c)
+            p.drawRect(QRectF(x - w, bot, 2 * w, max(top - bot, 1e-9)))
+        p.end()
+
+    def paint(self, p, *args):
+        p.drawPicture(0, 0, self.picture)
+
+    def boundingRect(self):
+        return QRectF(self.picture.boundingRect())
+
+
+class TimeAxis(pg.AxisItem):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.labels = []
+
+    def tickStrings(self, values, scale, spacing):
+        out = []
+        for v in values:
+            i = int(round(v))
+            out.append(self.labels[i] if 0 <= i < len(self.labels) else "")
+        return out
+
+
+class ChartWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        pg.setConfigOptions(antialias=True, background="#0b1220", foreground="#cbd5e1")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.title = QLabel("Click a ticker to see its 5-minute chart")
+        self.title.setStyleSheet("font-size:14px; font-weight:bold; padding:4px;")
+        lay.addWidget(self.title)
+        self.glw = pg.GraphicsLayoutWidget()
+        lay.addWidget(self.glw)
+        self.ax_price, self.ax_vol = TimeAxis(orientation="bottom"), TimeAxis(orientation="bottom")
+        self.price = self.glw.addPlot(row=0, col=0, axisItems={"bottom": self.ax_price})
+        self.vol = self.glw.addPlot(row=1, col=0, axisItems={"bottom": self.ax_vol})
+        self.glw.ci.layout.setRowStretchFactor(0, 4)
+        self.glw.ci.layout.setRowStretchFactor(1, 1)
+        self.vol.setXLink(self.price)
+        for plt in (self.price, self.vol):
+            plt.showGrid(x=True, y=True, alpha=0.15)
+            plt.setMouseEnabled(x=True, y=False)
+        self.price.showAxis("right")
+        self.price.hideAxis("left")
+        self.vol.showAxis("right")
+        self.vol.hideAxis("left")
+        self.legend = self.price.addLegend(offset=(10, 10), labelTextColor="#cbd5e1")
+
+    def clear(self, msg="Click a ticker to see its 5-minute chart"):
+        self.price.clear()
+        self.vol.clear()
+        self.title.setText(msg)
+
+    def show_ticker(self, res, df, bl, name=""):
+        self.price.clear()
+        self.vol.clear()
+        if df is None or bl is None:
+            self.title.setText(f"{res.ticker}: no chart data yet")
+            return
+        dates = np.array(df.index.date)
+        mins = eng.minutes_of(df.index)
+        ref = bl.ref_date
+        day = df[(dates == ref) & (mins >= eng.PRE_OPEN) & (mins < eng.AH_CLOSE)]
+        if day.empty:
+            self.title.setText(f"{res.ticker}: no bars for {ref}")
+            return
+        x = np.arange(len(day))
+        dm = eng.minutes_of(day.index)
+        labels = list(day.index.strftime("%H:%M"))
+        self.ax_price.labels = labels
+        self.ax_vol.labels = labels
+
+        # Session shading (pre-market / after-hours)
+        reg_mask = (dm >= eng.REG_OPEN) & (dm < eng.REG_CLOSE)
+        for mask in ((dm < eng.REG_OPEN), (dm >= eng.REG_CLOSE)):
+            if mask.any():
+                xs = x[mask]
+                region = pg.LinearRegionItem(values=(xs[0] - 0.5, xs[-1] + 0.5), movable=False,
+                                             brush=pg.mkBrush(148, 163, 184, 22))
+                region.setZValue(-10)
+                for line in region.lines:
+                    line.setPen(pg.mkPen(None))
+                self.price.addItem(region)
+
+        o, h, lo, c, v = (day[k].to_numpy() for k in ("Open", "High", "Low", "Close", "Volume"))
+        self.price.addItem(CandlestickItem(list(zip(x, o, h, lo, c))))
+
+        # EMAs computed on the same series the engine uses
+        reg_all = (mins >= eng.REG_OPEN) & (mins < eng.REG_CLOSE)
+        ind = df[((dates < ref) & reg_all) | ((dates == ref) & (mins >= eng.PRE_OPEN) & (mins < eng.AH_CLOSE))]
+        ef = eng.ema(ind["Close"], eng.EMA_FAST).reindex(day.index).to_numpy()
+        es = eng.ema(ind["Close"], eng.EMA_SLOW).reindex(day.index).to_numpy()
+        self.price.plot(x, ef, pen=pg.mkPen("#38bdf8", width=1.5), name=f"EMA {eng.EMA_FAST}")
+        self.price.plot(x, es, pen=pg.mkPen("#e879f9", width=1.5), name=f"EMA {eng.EMA_SLOW}")
+
+        # VWAP (anchored at 4:00 for pre-market, reset at 9:30)
+        first = True
+        for mask in ((dm < eng.REG_OPEN), reg_mask):
+            seg = day[mask]
+            vw = eng.vwap_series(seg) if not seg.empty else None
+            if vw is not None:
+                self.price.plot(x[mask], vw.to_numpy(), pen=pg.mkPen("#f59e0b", width=2),
+                                name="VWAP" if first else None)
+                first = False
+
+        # Opening range
+        if reg_mask.any():
+            orb_mask = reg_mask & (dm < eng.REG_OPEN + eng.ORB_MINUTES)
+            if orb_mask.any() and (reg_mask & ~orb_mask).any():
+                orh, orl = h[orb_mask].max(), lo[orb_mask].min()
+                x0, x1 = x[orb_mask][0], x[reg_mask][-1]
+                dash = pg.mkPen("#a3e635", width=1, style=Qt.PenStyle.DashLine)
+                self.price.plot([x0, x1], [orh, orh], pen=dash, name="Opening range")
+                self.price.plot([x0, x1], [orl, orl], pen=dash)
+
+        if np.isfinite(bl.prev_close):
+            line = pg.InfiniteLine(pos=bl.prev_close, angle=0,
+                                   pen=pg.mkPen("#94a3b8", width=1, style=Qt.PenStyle.DotLine),
+                                   label="prev close {value:.2f}",
+                                   labelOpts={"position": 0.93, "color": "#94a3b8"})
+            self.price.addItem(line)
+
+        brushes = [pg.mkBrush(34, 197, 94, 150) if cc >= oo else pg.mkBrush(239, 68, 68, 150)
+                   for oo, cc in zip(o, c)]
+        self.vol.addItem(pg.BarGraphItem(x=x, height=v, width=0.7, brushes=brushes, pen=pg.mkPen(None)))
+
+        self.price.setXRange(-1, len(x), padding=0.01)
+        ymin, ymax = float(np.nanmin(lo)), float(np.nanmax(h))
+        if np.isfinite(bl.prev_close):
+            ymin, ymax = min(ymin, bl.prev_close), max(ymax, bl.prev_close)
+        pad = (ymax - ymin) * 0.05 or 0.01
+        self.price.setYRange(ymin - pad, ymax + pad, padding=0)
+        self.vol.setYRange(0, float(np.nanmax(v)) * 1.1 if np.nanmax(v) > 0 else 1, padding=0)
+
+        rv = "n/a" if res.rvol is None else f"{res.rvol:.2f}x"
+        col = "#22c55e" if res.bias == "LONG" else "#ef4444"
+        self.title.setText(
+            f"<b>{res.ticker}</b> <span style='color:#94a3b8'>{name if name != res.ticker else ''}</span>"
+            f" &nbsp; ${res.price:,.2f} &nbsp; {fmt_pct(res.day_chg)} &nbsp;|&nbsp; "
+            f"Score <b>{res.score}</b> <span style='color:{col}'><b>{res.bias}</b></span> &nbsp;|&nbsp; "
+            f"Vol {fmt_volume(res.volume)} &nbsp;|&nbsp; RVOL {rv} &nbsp;|&nbsp; {ref:%a %b %d} &nbsp;|&nbsp; "
+            f"<span style='color:#94a3b8'>{result_flags(res)}</span>")
+
+
+# =============================================================================
+#  DIALOGS
+# =============================================================================
+SETTINGS_SPEC = {
+    "Filters": [
+        ("MIN_PRICE", "Min price ($)", "float", 0, 100000, 0.5, 2),
+        ("MAX_PRICE", "Max price ($)", "float", 0, 100000, 10, 2),
+        ("MIN_RVOL", "Min relative volume (x)", "float", 0, 50, 0.1, 2),
+        ("MIN_GAP_PCT", "Min gap (%)", "float", 0, 100, 0.5, 2),
+        ("MIN_INTRADAY_CHG_PCT", "Min change vs prev close (%)", "float", 0, 100, 0.5, 2),
+        ("MIN_AVG_DAILY_VOLUME", "Min avg daily volume (shares)", "int", 0, 2_000_000_000, 100_000),
+        ("REQUIRE_RVOL_IN_PREMARKET", "Require RVOL data in pre-market", "bool"),
+    ],
+    "Technicals": [
+        ("EMA_FAST", "Fast EMA", "int", 2, 100, 1),
+        ("EMA_SLOW", "Slow EMA", "int", 3, 400, 1),
+        ("RSI_PERIOD", "RSI period", "int", 2, 100, 1),
+        ("RSI_OVERBOUGHT", "RSI overbought", "int", 50, 100, 1),
+        ("RSI_OVERSOLD", "RSI oversold", "int", 0, 50, 1),
+        ("RSI_LONG_LO", "Long sweet spot: low", "int", 0, 100, 1),
+        ("RSI_LONG_HI", "Long sweet spot: high", "int", 0, 100, 1),
+        ("RSI_SHORT_LO", "Short sweet spot: low", "int", 0, 100, 1),
+        ("RSI_SHORT_HI", "Short sweet spot: high", "int", 0, 100, 1),
+        ("ORB_MINUTES", "Opening range (minutes)", "int", 5, 60, 5),
+        ("ALERT_SCORE", "Alert when score is at least", "int", 1, 10, 1),
+    ],
+    "Alerts": [
+        ("SOUND", "Play a sound on new alerts", "bool"),
+        ("DESKTOP_POPUPS", "Show Windows pop-up notifications", "bool"),
+        ("NTFY_ENABLED", "Send push notifications to my phone (ntfy)", "bool"),
+        ("NTFY_TOPIC", "ntfy topic", "str"),
+        ("NTFY_SERVER", "ntfy server", "str"),
+        ("PUSH_COOLDOWN_MIN", "Don't re-send the same setup for (minutes)", "int", 0, 1440, 5),
+        ("PUSH_PRE", "Push during pre-market", "bool"),
+        ("PUSH_OPEN", "Push during market hours", "bool"),
+        ("PUSH_AFTER", "Push during after-hours", "bool"),
+    ],
+    "Market scan": [
+        ("MARKET_TOP_N", "Deep-analyze the top N market movers", "int", 10, 300, 10),
+        ("MARKET_MIN_DAY_VOLUME", "Min shares traded today", "int", 0, 2_000_000_000, 100_000),
+        ("MARKET_PREMARKET_UNIVERSE", "Pre-market: check the N most liquid stocks", "int", 250, 2000, 250),
+        ("MARKET_INCLUDE_WATCHLIST", "Always include my watchlist too", "bool"),
+    ],
+    "Data && App": [
+        ("PROVIDER", "Data provider", "choice", ["yfinance", "alpaca", "polygon"]),
+        ("ALPACA_API_KEY", "Alpaca API key", "secret"),
+        ("ALPACA_API_SECRET", "Alpaca API secret", "secret"),
+        ("POLYGON_API_KEY", "Polygon API key", "secret"),
+        ("REFRESH_SECONDS", "Refresh every (seconds)", "int", 10, 3600, 5),
+        ("MINIMIZE_TO_TRAY", "Keep running in the system tray when closed", "bool"),
+        ("CHECK_UPDATES", "Check for updates automatically", "bool"),
+        ("AUTO_INSTALL_UPDATES", "Install updates automatically while the market is closed", "bool"),
+        ("UPDATE_REPO", "Update source (GitHub owner/repo; blank = built-in)", "str"),
+    ],
+}
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(520)
+        self.settings = settings
+        self.widgets = {}
+        lay = QVBoxLayout(self)
+        tabs = QTabWidget()
+        lay.addWidget(tabs)
+        for tab_name, fields in SETTINGS_SPEC.items():
+            page = QWidget()
+            form = QFormLayout(page)
+            form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+            for spec in fields:
+                key, label, kind = spec[0], spec[1], spec[2]
+                if kind == "float":
+                    w = QDoubleSpinBox()
+                    w.setRange(spec[3], spec[4])
+                    w.setSingleStep(spec[5])
+                    w.setDecimals(spec[6])
+                    w.setValue(float(settings[key]))
+                elif kind == "int":
+                    w = QSpinBox()
+                    w.setRange(spec[3], spec[4])
+                    w.setSingleStep(spec[5])
+                    w.setGroupSeparatorShown(True)
+                    w.setValue(int(settings[key]))
+                elif kind == "bool":
+                    w = QCheckBox()
+                    w.setChecked(bool(settings[key]))
+                elif kind == "choice":
+                    w = QComboBox()
+                    w.addItems(spec[3])
+                    w.setCurrentText(settings[key])
+                else:
+                    w = QLineEdit(str(settings[key]))
+                    if kind == "secret":
+                        w.setEchoMode(QLineEdit.EchoMode.Password)
+                self.widgets[key] = w
+                form.addRow(label, w)
+            if tab_name == "Alerts":
+                test = QPushButton("Send test notification")
+                test.clicked.connect(self.test_push)
+                form.addRow("", test)
+                info = QLabel(
+                    "<b>Phone setup:</b> install the free <b>ntfy</b> app (iPhone or Android), tap "
+                    "<b>+</b>, and subscribe to the topic above. Anyone who knows the topic name can "
+                    "read it, so keep the random name.")
+                info.setWordWrap(True)
+                info.setStyleSheet("color:#94a3b8;")
+                form.addRow(info)
+            if tab_name == "Market scan":
+                info = QLabel(
+                    "<b>Entire market</b> mode uses Yahoo's screener to search every Nasdaq, NYSE "
+                    "and NYSE American stock for movers on volume, using your Filters tab "
+                    "(price, % move, avg volume). The top N by move x volume get the full "
+                    "5-minute analysis. Higher N finds more but scans slower and risks rate "
+                    "limits; 50-120 works well. ETFs and OTC stocks are excluded "
+                    "(add ETFs like SPY to your watchlist and tick the box above).")
+                info.setWordWrap(True)
+                info.setStyleSheet("color:#94a3b8;")
+                form.addRow(info)
+            if tab_name == "Data && App":
+                info = QLabel("API keys are stored on this PC in settings.json. Only needed for "
+                              "Alpaca or Polygon; yfinance needs no key.")
+                info.setWordWrap(True)
+                info.setStyleSheet("color:#94a3b8;")
+                form.addRow(info)
+            tabs.addTab(page, tab_name)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel |
+                                QDialogButtonBox.StandardButton.RestoreDefaults)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        btns.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(self.restore_defaults)
+        lay.addWidget(btns)
+
+    def _value(self, key):
+        w = self.widgets[key]
+        if isinstance(w, (QDoubleSpinBox, QSpinBox)):
+            return w.value()
+        if isinstance(w, QCheckBox):
+            return w.isChecked()
+        if isinstance(w, QComboBox):
+            return w.currentText()
+        return w.text().strip()
+
+    def values(self) -> dict:
+        return {k: self._value(k) for k in self.widgets}
+
+    def restore_defaults(self):
+        for key, w in self.widgets.items():
+            if key in ("NTFY_TOPIC", "ALPACA_API_KEY", "ALPACA_API_SECRET", "POLYGON_API_KEY"):
+                continue
+            d = DEFAULTS[key]
+            if isinstance(w, (QDoubleSpinBox, QSpinBox)):
+                w.setValue(d)
+            elif isinstance(w, QCheckBox):
+                w.setChecked(d)
+            elif isinstance(w, QComboBox):
+                w.setCurrentText(d)
+            else:
+                w.setText(str(d))
+
+    def test_push(self):
+        topic, server = self._value("NTFY_TOPIC"), self._value("NTFY_SERVER")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+            QMessageBox.warning(self, "ntfy", "Topic may only use letters, numbers, - and _.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        ok, msg = send_push(server, topic, "Stock Scanner test",
+                            "Push notifications are working. Alerts will arrive here.",
+                            tags="white_check_mark", priority="default", blocking=True)
+        QApplication.restoreOverrideCursor()
+        if ok:
+            QMessageBox.information(self, "ntfy", f"Test sent to topic '{topic}'. Check your phone.")
+        else:
+            QMessageBox.warning(self, "ntfy", f"Could not send: {msg}")
+
+    def accept(self):
+        v = self.values()
+        problems = []
+        if v["MIN_PRICE"] >= v["MAX_PRICE"]:
+            problems.append("Min price must be below max price.")
+        if v["EMA_FAST"] >= v["EMA_SLOW"]:
+            problems.append("Fast EMA must be shorter than slow EMA.")
+        if v["RSI_LONG_LO"] > v["RSI_LONG_HI"] or v["RSI_SHORT_LO"] > v["RSI_SHORT_HI"]:
+            problems.append("RSI sweet-spot low must not exceed high.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v["NTFY_TOPIC"]):
+            problems.append("ntfy topic may only use letters, numbers, - and _.")
+        if not v["NTFY_SERVER"].startswith(("http://", "https://")):
+            problems.append("ntfy server must start with https://")
+        if v["PROVIDER"] == "alpaca" and not (v["ALPACA_API_KEY"] and v["ALPACA_API_SECRET"]):
+            problems.append("Alpaca needs both an API key and secret.")
+        if v["UPDATE_REPO"] and not upd.valid_repo(v["UPDATE_REPO"]):
+            problems.append("Update source must look like owner/repo.")
+        if v["PROVIDER"] == "polygon" and not v["POLYGON_API_KEY"]:
+            problems.append("Polygon needs an API key.")
+        if problems:
+            QMessageBox.warning(self, "Settings", "\n".join(problems))
+            return
+        super().accept()
+
+
+class WatchlistDialog(QDialog):
+    def __init__(self, tickers, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Watchlist")
+        self.resize(380, 560)
+        lay = QVBoxLayout(self)
+        add_row = QHBoxLayout()
+        self.entry = QLineEdit()
+        self.entry.setPlaceholderText("Add tickers, e.g.  GOOG, AMD  NFLX")
+        self.entry.returnPressed.connect(self.add)
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self.add)
+        add_row.addWidget(self.entry)
+        add_row.addWidget(add_btn)
+        lay.addLayout(add_row)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setSortingEnabled(True)
+        lay.addWidget(self.list)
+        self.count = QLabel()
+        lay.addWidget(self.count)
+        row = QHBoxLayout()
+        for text, fn in (("Remove selected", self.remove), ("Import .txt", self.import_txt),
+                         ("Export .txt", self.export_txt), ("Reset", self.reset)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+        self.set_tickers(tickers)
+
+    def tickers(self):
+        return sorted(self.list.item(i).text() for i in range(self.list.count()))
+
+    def set_tickers(self, tickers):
+        self.list.clear()
+        self.list.addItems(sorted(set(tickers)))
+        self._update_count()
+
+    def _update_count(self):
+        self.count.setText(f"{self.list.count()} tickers")
+
+    def add(self):
+        toks = [t.strip().upper() for t in re.split(r"[\s,;]+", self.entry.text()) if t.strip()]
+        bad = [t for t in toks if not re.fullmatch(r"[A-Z0-9.\-^=]{1,12}", t)]
+        if bad:
+            QMessageBox.warning(self, "Watchlist", "Not valid tickers: " + ", ".join(bad))
+            return
+        self.set_tickers(self.tickers() + toks)
+        self.entry.clear()
+
+    def remove(self):
+        for item in self.list.selectedItems():
+            self.list.takeItem(self.list.row(item))
+        self._update_count()
+
+    def import_txt(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import watchlist", "", "Text files (*.txt);;All files (*)")
+        if path:
+            try:
+                self.set_tickers(self.tickers() + eng.load_watchlist(path))
+            except OSError as exc:
+                QMessageBox.warning(self, "Watchlist", str(exc))
+
+    def export_txt(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export watchlist", "watchlist.txt", "Text files (*.txt)")
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(self.tickers()) + "\n")
+
+    def reset(self):
+        self.set_tickers(eng.DEFAULT_WATCHLIST)
+
+    def accept(self):
+        if not self.tickers():
+            QMessageBox.warning(self, "Watchlist", "Add at least one ticker.")
+            return
+        super().accept()
+
+
+class HistoryDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Alert history")
+        self.resize(1100, 520)
+        lay = QVBoxLayout(self)
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().setVisible(False)
+        lay.addWidget(self.table)
+        row = QHBoxLayout()
+        self.info = QLabel()
+        row.addWidget(self.info)
+        row.addStretch()
+        for text, fn in (("Refresh", self.load), ("Open in Excel", self.open_csv),
+                         ("Clear history", self.clear_history), ("Close", self.accept)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.load()
+
+    def load(self):
+        rows = []
+        if HISTORY_FILE.exists():
+            with open(HISTORY_FILE, "r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        rows.reverse()
+        self.table.setSortingEnabled(False)
+        self.table.clear()
+        self.table.setColumnCount(len(HISTORY_FIELDS))
+        self.table.setHorizontalHeaderLabels(HISTORY_FIELDS)
+        self.table.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            for j, f in enumerate(HISTORY_FIELDS):
+                item = QTableWidgetItem(r.get(f, ""))
+                if f == "bias":
+                    item.setForeground(QBrush(GREEN if r.get(f) == "LONG" else RED))
+                self.table.setItem(i, j, item)
+        self.table.setSortingEnabled(True)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.info.setText(f"{len(rows)} alerts  |  {HISTORY_FILE}")
+
+    def open_csv(self):
+        if not HISTORY_FILE.exists():
+            QMessageBox.information(self, "Alert history", "No alerts recorded yet.")
+            return
+        if hasattr(os, "startfile"):
+            os.startfile(str(HISTORY_FILE))
+        else:
+            QMessageBox.information(self, "Alert history", str(HISTORY_FILE))
+
+    def clear_history(self):
+        if HISTORY_FILE.exists() and QMessageBox.question(
+                self, "Clear history", "Delete all saved alerts? This can't be undone.") == \
+                QMessageBox.StandardButton.Yes:
+            HISTORY_FILE.unlink()
+            self.load()
+
+
+# =============================================================================
+#  AUTO-UPDATE
+# =============================================================================
+class UpdateManager(QObject):
+    """Runs update checks/downloads on background threads; results come back as signals."""
+    checked = Signal(object, str, bool)          # UpdateInfo | None, error text, manual?
+    progress = Signal(int)
+    downloaded = Signal(object, str)             # UpdateInfo, path to verified new exe
+    failed = Signal(str)
+
+    def check(self, repo: str, manual: bool):
+        def go():
+            try:
+                self.checked.emit(upd.check_latest(repo, APP_VERSION), "", manual)
+            except Exception as exc:  # noqa: BLE001
+                self.checked.emit(None, str(exc), manual)
+        threading.Thread(target=go, daemon=True).start()
+
+    def download(self, info):
+        def go():
+            try:
+                path = upd.download(info, Path(sys.executable).parent, APP_VERSION, self.progress.emit)
+                self.downloaded.emit(info, str(path))
+            except Exception as exc:  # noqa: BLE001
+                self.failed.emit(str(exc))
+        threading.Thread(target=go, daemon=True).start()
+
+
+# =============================================================================
+#  MAIN WINDOW
+# =============================================================================
+class MainWindow(QMainWindow):
+    request_scan = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME}  v{APP_VERSION}")
+        self.icon = make_icon(256)
+        self.setWindowIcon(self.icon)
+        self.settings = load_settings()
+        apply_to_engine(self.settings)
+
+        self.results, self.stats = [], {}
+        self.prev_alerts, self.new_alerts = set(), set()
+        self.push_sent = {}
+        self.busy = False
+        self.running = True
+        self.pending_rebuild = False
+        self.quitting = False
+        self.backoff = 1
+        self.next_scan_at = time.monotonic()
+        self.selected_ticker = None
+        self.last_error = ""
+        self.names = {}
+        self.update_info = None
+        self.update_path = None
+        self.downloading = False
+        self.install_when_ready = False
+        self.load_state()
+
+        # Worker thread
+        self.thread = QThread(self)
+        self.worker = ScanWorker()
+        self.worker.moveToThread(self.thread)
+        self.request_scan.connect(self.worker.run)
+        self.worker.finished.connect(self.on_scan_done)
+        self.worker.failed.connect(self.on_scan_failed)
+        self.thread.start()
+        self.build_scanner()
+
+        self._build_ui()
+        self._build_tray()
+        self._restore_geometry()
+
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self.tick)
+        self.clock.start(1000)
+        QTimer.singleShot(300, self.scan_now)
+
+        # Auto-update: clean leftovers, check shortly after start, then every few hours
+        upd.cleanup_old_versions()
+        self.updater = UpdateManager()
+        self.updater.checked.connect(self.on_update_checked)
+        self.updater.progress.connect(self.on_update_progress)
+        self.updater.downloaded.connect(self.on_update_downloaded)
+        self.updater.failed.connect(self.on_update_failed)
+        QTimer.singleShot(20_000, lambda: self.check_updates(manual=False))
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(lambda: self.check_updates(manual=False))
+        self.update_timer.start(UPDATE_CHECK_HOURS * 3600 * 1000)
+        if "--updated" in sys.argv:
+            QTimer.singleShot(1500, self.announce_updated)
+
+    # ---------- setup ----------
+    def build_scanner(self):
+        try:
+            inner = eng.make_provider(self.settings["PROVIDER"])
+        except SystemExit as exc:
+            QMessageBox.warning(self, APP_NAME, f"{exc}\nFalling back to yfinance.")
+            self.settings["PROVIDER"] = "yfinance"
+            save_settings(self.settings)
+            inner = eng.make_provider("yfinance")
+        self.provider = CachingProvider(inner)
+        self.scanner = eng.Scanner(self.provider, list(self.settings["WATCHLIST"]))
+        self.worker.scanner = self.scanner
+        self.sync_worker()
+
+    def sync_worker(self):
+        self.worker.universe = self.settings["UNIVERSE"]
+        self.worker.watchlist = list(self.settings["WATCHLIST"])
+        self.worker.include_watchlist = self.settings["MARKET_INCLUDE_WATCHLIST"]
+
+    def _build_ui(self):
+        tb = QToolBar("Main")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.act_pause = QAction("Pause", self)
+        self.act_pause.triggered.connect(self.toggle_pause)
+        act_scan = QAction("Scan now", self)
+        act_scan.setShortcut("F5")
+        act_scan.triggered.connect(self.scan_now)
+        act_settings = QAction("Settings", self)
+        act_settings.triggered.connect(self.open_settings)
+        act_watch = QAction("Watchlist", self)
+        act_watch.triggered.connect(self.open_watchlist)
+        act_hist = QAction("Alert history", self)
+        act_hist.triggered.connect(lambda: HistoryDialog(self).exec())
+        act_folder = QAction("Data folder", self)
+        act_folder.triggered.connect(self.open_data_folder)
+        act_upd = QAction("Check for updates", self)
+        act_upd.triggered.connect(lambda: self.check_updates(manual=True))
+        tb.addWidget(QLabel("  Scan: "))
+        self.universe_box = QComboBox()
+        self.universe_box.addItem("Entire market", "market")
+        self.universe_box.addItem("My watchlist", "watchlist")
+        self.universe_box.setCurrentIndex(0 if self.settings["UNIVERSE"] == "market" else 1)
+        self.universe_box.currentIndexChanged.connect(self.on_universe_changed)
+        tb.addWidget(self.universe_box)
+        tb.addSeparator()
+        for a in (self.act_pause, act_scan, act_settings, act_watch, act_hist, act_folder, act_upd):
+            tb.addAction(a)
+
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(6, 6, 6, 0)
+        bar = QHBoxLayout()
+        self.session_lbl = QLabel()
+        self.session_lbl.setStyleSheet("padding:4px 10px; border-radius:4px; font-weight:bold; color:white;")
+        self.clock_lbl = QLabel()
+        self.clock_lbl.setStyleSheet("font-size:13px; padding-left:8px;")
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter ticker...")
+        self.search.setMaximumWidth(180)
+        self.show_failed = QCheckBox("Show tickers that fail filters")
+        self.show_failed.setChecked(self.settings["SHOW_FAILED"])
+        self.show_failed.toggled.connect(self.on_show_failed)
+        bar.addWidget(self.session_lbl)
+        bar.addWidget(self.clock_lbl)
+        self.update_btn = QPushButton()
+        self.update_btn.setStyleSheet("QPushButton { background:#b45309; color:white; font-weight:bold; "
+                                      "padding:4px 12px; border-radius:4px; border:0; } "
+                                      "QPushButton:hover { background:#d97706; }")
+        self.update_btn.clicked.connect(self.on_update_button)
+        self.update_btn.hide()
+        bar.addSpacing(12)
+        bar.addWidget(self.update_btn)
+        bar.addStretch()
+        bar.addWidget(self.show_failed)
+        bar.addWidget(self.search)
+        tl.addLayout(bar)
+
+        self.model = ResultsModel()
+        self.proxy = QSortFilterProxyModel(self)
+        self.proxy.setSourceModel(self.model)
+        self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
+        self.proxy.setFilterKeyColumn(1)
+        self.proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.search.textChanged.connect(self.proxy.setFilterFixedString)
+        self.table = QTableView()
+        self.table.setModel(self.proxy)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(26)
+        hh = self.table.horizontalHeader()
+        for i in range(len(COLS)):
+            hh.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(C_FLAG, QHeaderView.ResizeMode.Stretch)
+        self.table.selectionModel().currentRowChanged.connect(self.on_row_selected)
+        tl.addWidget(self.table)
+
+        self.chart = ChartWidget()
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.addWidget(top)
+        self.splitter.addWidget(self.chart)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.setCentralWidget(self.splitter)
+
+        sb = QStatusBar()
+        self.setStatusBar(sb)
+        self.status_lbl = QLabel("Starting...")
+        self.count_lbl = QLabel()
+        self.count_lbl.setStyleSheet("font-weight:bold; color:#facc15; padding-right:8px;")
+        sb.addWidget(self.status_lbl, 1)
+        sb.addPermanentWidget(self.count_lbl)
+        self.tick()
+
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(self.icon, self)
+        self.tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        menu.addAction("Show", self.show_normal)
+        menu.addAction("Scan now", self.scan_now)
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit_app)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: self.show_normal() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+
+    def _restore_geometry(self):
+        qs = QSettings("StockScanner", "App")
+        geo = qs.value("geometry")
+        if geo:
+            self.restoreGeometry(geo)
+        else:
+            self.resize(1400, 900)
+        split = qs.value("splitter")
+        if split:
+            self.splitter.restoreState(split)
+
+    # ---------- scanning ----------
+    def scan_now(self):
+        if self.busy:
+            return
+        self.busy = True
+        self.sync_worker()
+        if self.settings["UNIVERSE"] == "market":
+            self.status_lbl.setText("Searching the entire market for movers, then analyzing the top ones...")
+        else:
+            n = len(self.settings["WATCHLIST"])
+            self.status_lbl.setText(f"Scanning {n} watchlist tickers with {self.provider.name}...")
+        self.request_scan.emit()
+
+    @Slot(list, dict)
+    def on_scan_done(self, results, stats):
+        self.busy = False
+        self.results, self.stats = results, stats
+        self.names.update(stats.get("names") or {})
+        keep = set(self.scanner.tickers)
+        with self.provider.lock:                 # free memory for tickers no longer scanned
+            for t in [t for t in self.provider.cache if t not in keep]:
+                del self.provider.cache[t]
+        current = {(r.ticker, r.bias) for r in results
+                   if not r.error and r.passed and r.score >= eng.ALERT_SCORE}
+        self.new_alerts = current - self.prev_alerts
+        self.prev_alerts = current
+        if stats["rate_limited"] and stats["rate_limited"] >= max(3, stats["scanned"] // 4):
+            self.backoff = min(self.backoff * 2, 8)
+        else:
+            self.backoff = 1
+        self.next_scan_at = time.monotonic() + self.settings["REFRESH_SECONDS"] * self.backoff
+        self.last_error = ""
+        self.refresh_table()
+        if self.new_alerts:
+            self.handle_alerts(stats)
+        if self.pending_rebuild:
+            self.pending_rebuild = False
+            self.build_scanner()
+            self.next_scan_at = time.monotonic()
+        self.update_status()
+
+    @Slot(str)
+    def on_scan_failed(self, msg):
+        self.busy = False
+        self.last_error = msg
+        self.next_scan_at = time.monotonic() + self.settings["REFRESH_SECONDS"]
+        if self.pending_rebuild:
+            self.pending_rebuild = False
+            self.build_scanner()
+        self.update_status()
+
+    def handle_alerts(self, stats):
+        session = stats["session"]
+        by_key = {(r.ticker, r.bias): r for r in self.results if not r.error}
+        alerts = [by_key[k] for k in sorted(self.new_alerts) if k in by_key]
+        alerts.sort(key=lambda r: -r.score)
+        if self.settings["SOUND"]:
+            play_alert_sound()
+        lines = []
+        for r in alerts:
+            rv = "n/a" if r.rvol is None else f"{r.rvol:.1f}x"
+            lines.append(f"{r.ticker} {r.bias} {r.score}/10  vol {fmt_volume(r.volume)}  ${r.price:,.2f} {fmt_pct(r.day_chg)}  "
+                         f"RVOL {rv}  {', '.join(r.flags[:3])}")
+        if self.settings["DESKTOP_POPUPS"] and self.tray.isVisible():
+            self.tray.showMessage(f"{len(alerts)} new setup(s)", "\n".join(lines[:5]),
+                                  QSystemTrayIcon.MessageIcon.Information, 8000)
+        if session == "CLOSED":
+            return                                   # don't log or push stale weekend data
+        self.log_history(alerts, stats)
+        allowed = {"PRE-MARKET": self.settings["PUSH_PRE"], "MARKET OPEN": self.settings["PUSH_OPEN"],
+                   "AFTER-HOURS": self.settings["PUSH_AFTER"]}.get(session, False)
+        if not (self.settings["NTFY_ENABLED"] and allowed):
+            return
+        now = time.time()
+        cool = self.settings["PUSH_COOLDOWN_MIN"] * 60
+        to_push = []
+        for r, line in zip(alerts, lines):
+            key = (r.ticker, r.bias)
+            if now - self.push_sent.get(key, 0) >= cool:
+                self.push_sent[key] = now
+                to_push.append((r, line))
+        if not to_push:
+            return
+        if len(to_push) == 1:
+            r = to_push[0][0]
+            title = f"{r.ticker} {r.bias} setup - score {r.score}"
+        else:
+            title = f"{len(to_push)} new setups ({session.title()})"
+        tags = "chart_with_upwards_trend" if to_push[0][0].bias == "LONG" else "chart_with_downwards_trend"
+        send_push(self.settings["NTFY_SERVER"], self.settings["NTFY_TOPIC"], title,
+                  "\n".join(line for _, line in to_push), tags=tags)
+
+    def log_history(self, alerts, stats):
+        new_file = not HISTORY_FILE.exists()
+        try:
+            with open(HISTORY_FILE, "a", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=HISTORY_FIELDS)
+                if new_file:
+                    w.writeheader()
+                for r in alerts:
+                    w.writerow({
+                        "time_et": f"{stats['when']:%Y-%m-%d %H:%M:%S}", "session": stats["session"],
+                        "ticker": r.ticker, "bias": r.bias, "score": r.score,
+                        "price": f"{r.price:.2f}",
+                        "pct_chg": "" if r.day_chg is None else f"{r.day_chg:.2f}",
+                        "gap_pct": "" if r.gap is None else f"{r.gap:.2f}",
+                        "rvol": "" if r.rvol is None else f"{r.rvol:.2f}",
+                        "vwap_diff_pct": "" if r.vwap_diff is None else f"{r.vwap_diff:.2f}",
+                        "rsi": "" if r.rsi is None else f"{r.rsi:.1f}",
+                        "flags": ", ".join(r.flags)})
+        except OSError as exc:
+            eng.log.warning("could not write history: %s", exc)
+
+    # ---------- table / chart ----------
+    def refresh_table(self):
+        good = [r for r in self.results if not r.error]
+        passed = sorted([r for r in good if r.passed], key=lambda r: (-r.score, -(r.rvol or 0)))
+        rows = passed
+        if self.show_failed.isChecked():
+            rows = rows + sorted([r for r in good if not r.passed], key=lambda r: -r.score)
+        self.model.set_rows(list(enumerate(rows, 1)), self.new_alerts, eng.ALERT_SCORE, self.names)
+        self.count_lbl.setText(f"{len(passed)} setups pass filters")
+        if self.selected_ticker:
+            for i, (_, r) in enumerate(self.model.rows):
+                if r.ticker == self.selected_ticker:
+                    idx = self.proxy.mapFromSource(self.model.index(i, 0))
+                    if idx.isValid():
+                        self.table.selectRow(idx.row())
+                    self.show_chart(r)
+                    break
+
+    def on_show_failed(self, checked):
+        self.settings["SHOW_FAILED"] = checked
+        save_settings(self.settings)
+        self.refresh_table()
+
+    def on_row_selected(self, current, _previous):
+        if not current.isValid():
+            return
+        src = self.proxy.mapToSource(current)
+        if not src.isValid() or src.row() >= len(self.model.rows):
+            return
+        r = self.model.rows[src.row()][1]
+        self.selected_ticker = r.ticker
+        self.show_chart(r)
+
+    def show_chart(self, r):
+        try:
+            self.chart.show_ticker(r, self.provider.bars(r.ticker), self.scanner.baselines.get(r.ticker),
+                                   self.names.get(r.ticker, ""))
+        except Exception as exc:  # noqa: BLE001
+            eng.log.exception("chart failed for %s: %s", r.ticker, exc)
+            self.chart.clear(f"{r.ticker}: chart unavailable ({type(exc).__name__})")
+
+    # ---------- status ----------
+    def tick(self):
+        now = datetime.now(eng.ET)
+        session = eng.market_session(now)
+        self.session_lbl.setText(f" {session} ")
+        self.session_lbl.setStyleSheet(
+            f"padding:4px 10px; border-radius:4px; font-weight:bold; color:white; "
+            f"background:{SESSION_COLORS[session]};")
+        self.clock_lbl.setText(f"{now:%a %b %d  %H:%M:%S} ET")
+        if session == "CLOSED":
+            self.maybe_auto_install(session)
+        if self.running and not self.busy and time.monotonic() >= self.next_scan_at:
+            self.scan_now()
+        if not self.busy:
+            self.update_status()
+
+    def update_status(self):
+        s = self.stats
+        parts = []
+        if not self.running:
+            parts.append("PAUSED")
+        elif not self.busy:
+            parts.append(f"Next scan in {max(0, int(self.next_scan_at - time.monotonic()) + 1)}s")
+        if s:
+            if s.get("universe_note"):
+                parts.append(s["universe_note"])
+            parts.append(f"{self.provider.name} | scanned {s['scanned']} | ok {s['ok']} | "
+                         f"errors {s['errors']} | {s['duration']:.1f}s | last {s['when']:%H:%M:%S} ET")
+            if s["scanned"] and s["ok"] == 0:
+                parts.append("NO DATA RECEIVED - check your internet connection")
+            if s["rate_limited"] and self.backoff > 1:
+                parts.append(f"rate limited: refresh slowed x{self.backoff}")
+            if self.scanner.dropped:
+                parts.append("skipping (no data): " + ", ".join(sorted(self.scanner.dropped)))
+        if self.last_error:
+            parts.append(f"last scan failed: {self.last_error}")
+        if self.busy:
+            return
+        self.status_lbl.setText("   |   ".join(parts))
+
+    # ---------- actions ----------
+    def on_universe_changed(self, _index):
+        self.settings["UNIVERSE"] = self.universe_box.currentData()
+        save_settings(self.settings)
+        self.sync_worker()
+        self.prev_alerts = set()                      # fresh universe, fresh alerts
+        self.next_scan_at = time.monotonic()
+
+    # ---------- auto-update ----------
+    def update_repo(self):
+        return self.settings.get("UPDATE_REPO") or UPDATE_REPO_DEFAULT
+
+    def check_updates(self, manual: bool):
+        if self.downloading or (not manual and not self.settings["CHECK_UPDATES"]):
+            return
+        repo = self.update_repo()
+        if not upd.valid_repo(repo):
+            if manual:
+                QMessageBox.information(self, APP_NAME, "No update source is set yet "
+                                        "(Settings > Data & App > Update source).")
+            return
+        self.updater.check(repo, manual)
+
+    @Slot(object, str, bool)
+    def on_update_checked(self, info, error, manual):
+        if error:
+            eng.log.warning("update check failed: %s", error)
+            if manual:
+                QMessageBox.warning(self, APP_NAME, f"Couldn't check for updates:\n{error}")
+            return
+        if info is None or not upd.is_newer(info.version, APP_VERSION):
+            if manual:
+                QMessageBox.information(self, APP_NAME, f"You're on the latest version (v{APP_VERSION}).")
+            return
+        self.update_info = info
+        self.update_btn.show()
+        if not upd.is_frozen():
+            self.update_btn.setText(f"Update v{info.version} available - open download page")
+            return
+        if self.update_path and self.update_info.version == info.version:
+            return                                            # already downloaded
+        if self.settings["AUTO_INSTALL_UPDATES"] or manual:
+            self.install_when_ready = manual
+            self.start_update_download()
+        else:
+            self.update_btn.setText(f"Update v{info.version} available - click to install")
+
+    def start_update_download(self):
+        if self.downloading or not self.update_info:
+            return
+        self.downloading = True
+        self.update_btn.setText(f"Downloading v{self.update_info.version}... 0%")
+        self.updater.download(self.update_info)
+
+    @Slot(int)
+    def on_update_progress(self, pct):
+        if self.update_info:
+            self.update_btn.setText(f"Downloading v{self.update_info.version}... {pct}%")
+
+    @Slot(object, str)
+    def on_update_downloaded(self, info, path):
+        self.downloading = False
+        self.update_path = path
+        self.update_btn.setText(f"Update v{info.version} ready - click to restart now "
+                                f"(or it installs itself when the market closes)")
+        self.update_btn.setToolTip(info.notes[:1500] or info.page_url)
+        if self.install_when_ready:
+            self.install_update()
+        else:
+            self.maybe_auto_install(eng.market_session(datetime.now(eng.ET)))
+
+    @Slot(str)
+    def on_update_failed(self, msg):
+        self.downloading = False
+        self.install_when_ready = False
+        eng.log.warning("update download failed: %s", msg)
+        self.update_btn.setText("Update download failed - will retry later (click to retry now)")
+
+    def on_update_button(self):
+        if not self.update_info:
+            return
+        if not upd.is_frozen():
+            QDesktopServices.openUrl(QUrl(self.update_info.page_url))
+        elif self.update_path:
+            if QMessageBox.question(self, APP_NAME, f"Restart now to install v{self.update_info.version}?"
+                                    "\n\nScanning pauses for a few seconds.") == QMessageBox.StandardButton.Yes:
+                self.install_update()
+        else:
+            self.install_when_ready = True
+            self.start_update_download()
+
+    def maybe_auto_install(self, session):
+        if (self.update_path and self.settings["AUTO_INSTALL_UPDATES"] and session == "CLOSED"
+                and not self.busy and not self.downloading):
+            self.install_update()
+
+    def install_update(self):
+        path, self.update_path = self.update_path, None
+        if not path:
+            return
+        self.save_state()
+        try:
+            upd.apply_and_restart(Path(path), ["--updated"])
+        except Exception as exc:  # noqa: BLE001
+            eng.log.exception("update install failed: %s", exc)
+            self.update_btn.setText(f"Update install failed: {exc}")
+            return
+        self.quitting = True
+        self.close()
+
+    def announce_updated(self):
+        msg = f"Updated to v{APP_VERSION}."
+        self.status_lbl.setText(msg)
+        if self.tray.isVisible():
+            self.tray.showMessage(APP_NAME, msg, QSystemTrayIcon.MessageIcon.Information, 6000)
+        if self.settings["NTFY_ENABLED"]:
+            send_push(self.settings["NTFY_SERVER"], self.settings["NTFY_TOPIC"],
+                      f"Stock Scanner updated to v{APP_VERSION}", "The scanner restarted and is running.",
+                      tags="arrows_counterclockwise", priority="low")
+
+    # ---------- state carried across restarts ----------
+    def save_state(self):
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as fh:
+                json.dump({"saved": time.time(), "prev_alerts": sorted(self.prev_alerts),
+                           "push_sent": [[t, b, ts] for (t, b), ts in self.push_sent.items()]}, fh)
+        except OSError as exc:
+            eng.log.warning("could not save state: %s", exc)
+
+    def load_state(self):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            STATE_FILE.unlink()
+        except (OSError, ValueError):
+            return
+        if time.time() - float(st.get("saved", 0)) > 3600:
+            return                                       # too old to matter
+        self.prev_alerts = {tuple(x) for x in st.get("prev_alerts", [])}
+        self.push_sent = {(t, b): float(ts) for t, b, ts in st.get("push_sent", [])}
+
+    def toggle_pause(self):
+        self.running = not self.running
+        self.act_pause.setText("Resume" if not self.running else "Pause")
+        if self.running:
+            self.next_scan_at = time.monotonic()
+        self.update_status()
+
+    def open_settings(self):
+        dlg = SettingsDialog(self.settings, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new = dlg.values()
+        rebuild = any(new[k] != self.settings[k] for k in
+                      ("PROVIDER", "ALPACA_API_KEY", "ALPACA_API_SECRET", "POLYGON_API_KEY"))
+        self.settings.update(new)
+        save_settings(self.settings)
+        apply_to_engine(self.settings)
+        if rebuild:
+            if self.busy:
+                self.pending_rebuild = True
+            else:
+                self.build_scanner()
+        self.next_scan_at = time.monotonic()            # rescan with new settings
+        self.refresh_table()
+
+    def open_watchlist(self):
+        dlg = WatchlistDialog(self.settings["WATCHLIST"], self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        tickers = dlg.tickers()
+        self.settings["WATCHLIST"] = tickers
+        save_settings(self.settings)
+        self.scanner.tickers = list(tickers)
+        self.scanner.dropped.difference_update(tickers)
+        self.next_scan_at = time.monotonic()
+
+    def open_data_folder(self):
+        if hasattr(os, "startfile"):
+            os.startfile(str(DATA_DIR))
+        else:
+            QMessageBox.information(self, APP_NAME, str(DATA_DIR))
+
+    def show_normal(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        self.quitting = True
+        self.close()
+
+    def closeEvent(self, event):
+        if self.settings["MINIMIZE_TO_TRAY"] and not self.quitting and self.tray.isVisible():
+            self.hide()
+            self.tray.showMessage(APP_NAME, "Still scanning in the background. Right-click the tray "
+                                  "icon to quit.", QSystemTrayIcon.MessageIcon.Information, 4000)
+            event.ignore()
+            return
+        self.save_state()
+        qs = QSettings("StockScanner", "App")
+        qs.setValue("geometry", self.saveGeometry())
+        qs.setValue("splitter", self.splitter.saveState())
+        self.clock.stop()
+        self.tray.hide()
+        self.thread.quit()
+        self.thread.wait(3000)
+        event.accept()
+        QApplication.quit()
+
+
+def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StockScanner.App")
+        except Exception:  # noqa: BLE001
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+    dark_palette(app)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

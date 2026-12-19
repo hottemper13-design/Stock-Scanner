@@ -1,0 +1,8 @@
+yfinance>=1.0
+pandas
+numpy
+requests
+rich
+tzdata
+PySide6>=6.5
+pyqtgraph>=0.13.3

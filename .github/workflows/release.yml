@@ -1,0 +1,79 @@
+# Builds StockScanner.exe on a Windows runner and publishes it as a GitHub Release.
+# Release a new version:   git tag v1.3.0  &&  git push origin v1.3.0
+# Installed apps find the release on their next update check and update themselves.
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:          # manual test build (uploads an artifact, no release)
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          $src = Get-Content scanner_app.py -Raw
+          $new = $src -replace '(?m)^APP_VERSION = ".*"', "APP_VERSION = `"$v`""
+          if ($new -eq $src -and $src -notmatch "(?m)^APP_VERSION = `"$v`"") { throw "APP_VERSION line not found" }
+          Set-Content scanner_app.py $new -NoNewline -Encoding utf8
+          Select-String -Path scanner_app.py -Pattern '^APP_VERSION'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Smoke test
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "import scanner_app, stock_scanner, updater; print('version', scanner_app.APP_VERSION)"
+
+      - name: Build exe
+        shell: cmd
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name StockScanner --icon app.ico
+          --collect-data tzdata --collect-all curl_cffi --collect-submodules yfinance
+          --collect-data pyqtgraph --exclude-module pyqtgraph.examples
+          --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module tkinter --exclude-module matplotlib
+          --exclude-module pyqtgraph.opengl --exclude-module OpenGL
+          scanner_app.py
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist/StockScanner.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  StockScanner.exe" | Out-File dist/StockScanner.exe.sha256 -Encoding ascii -NoNewline
+          Get-Content dist/StockScanner.exe.sha256
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/StockScanner.exe
+            dist/StockScanner.exe.sha256
+          generate_release_notes: true
+
+      - name: Upload test build
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: StockScanner
+          path: dist/
