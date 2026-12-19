@@ -8,6 +8,8 @@ WHAT'S IN THIS FOLDER
   scanner_app.py     The desktop app (window, chart, settings, alerts)
   stock_scanner.py   The scanning engine (also still runs on its own in a terminal)
   updater.py         Auto-update from GitHub Releases
+  theme.py           Donut-shop look (colors, donuts, sprinkles)
+  assets/            Fredoka + Nunito fonts (SIL Open Font License)
   build_exe.bat      Builds StockScanner.exe and puts a shortcut on your desktop
   run_app.bat        Runs the app straight from Python, no build needed
   requirements.txt   Python packages the app needs
@@ -90,6 +92,11 @@ AUTO-UPDATE
   Turn either behaviour off in Settings > Data & App.
   (Auto-install works for StockScanner.exe. If you run from source with
   run_app.bat, the button opens the download page instead.)
+
+LOOK & FEEL
+  Donut-shop theme: chocolate background, sprinkles, frosted banner,
+  donut-ring score gauges. Donuts wear Santa hats in December.
+  Rename the banner in Settings > Data & App > Banner title.
 
 WHERE YOUR DATA LIVES
   %APPDATA%\StockScanner\   (toolbar > "Data folder" opens it)

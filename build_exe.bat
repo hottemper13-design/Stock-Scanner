@@ -10,7 +10,7 @@ echo.
 echo === Building StockScanner.exe (takes a few minutes) ===
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name StockScanner --icon app.ico ^
   --collect-data tzdata --collect-all curl_cffi --collect-submodules yfinance ^
-  --collect-data pyqtgraph --exclude-module pyqtgraph.examples ^
+  --collect-data pyqtgraph --exclude-module pyqtgraph.examples --add-data assets:assets ^
   --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module tkinter --exclude-module matplotlib ^
   --exclude-module pyqtgraph.opengl --exclude-module OpenGL ^
   scanner_app.py || goto :err

@@ -47,22 +47,23 @@ import requests                                                # noqa: E402
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF,  # noqa: E402
                             QRectF, QSettings, QSortFilterProxyModel, Qt, QThread,
                             QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QIcon,  # noqa: E402
-                           QPainter, QPainterPath, QPalette, QPen, QPicture, QPixmap)
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QIcon,  # noqa: E402
+                           QPainter, QPicture)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # noqa: E402
                                QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
                                QMessageBox, QPushButton, QSpinBox, QSplitter,
                                QStatusBar, QSystemTrayIcon, QTableView, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout,
+                               QTableWidgetItem, QTabWidget, QVBoxLayout,
                                QWidget)
 
 import stock_scanner as eng                                    # noqa: E402
+import theme as th                                             # noqa: E402
 import updater as upd                                          # noqa: E402
 
 APP_NAME = "Stock Scanner"
-APP_VERSION = "1.2.0"                    # stamped from the git tag by the release build
+APP_VERSION = "1.3.0"                    # stamped from the git tag by the release build
 UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
 UPDATE_CHECK_HOURS = 6
 STATE_FILE = DATA_DIR / "state.json"
@@ -91,6 +92,7 @@ DEFAULTS = {
     "MARKET_PREMARKET_UNIVERSE": 1000, "MARKET_INCLUDE_WATCHLIST": False,
     "WATCHLIST": list(eng.DEFAULT_WATCHLIST),
     "CHECK_UPDATES": True, "AUTO_INSTALL_UPDATES": True, "UPDATE_REPO": "",
+    "BANNER_TITLE": "Stock Scanner",
 }
 ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADAY_CHG_PCT",
                "MIN_AVG_DAILY_VOLUME", "REQUIRE_RVOL_IN_PREMARKET", "EMA_FAST", "EMA_SLOW",
@@ -239,68 +241,17 @@ def result_flags(r) -> str:
 # =============================================================================
 #  LOOK & FEEL
 # =============================================================================
-GREEN, RED = QColor("#22c55e"), QColor("#ef4444")
-YELLOW, DIM, TEXT = QColor("#facc15"), QColor("#6b7280"), QColor("#e5e7eb")
-ALERT_LONG_BG, ALERT_SHORT_BG = QColor("#166534"), QColor("#991b1b")
-SESSION_COLORS = {"PRE-MARKET": "#ca8a04", "MARKET OPEN": "#16a34a",
-                  "AFTER-HOURS": "#9333ea", "CLOSED": "#dc2626"}
+GREEN, RED = th.MINT, QColor("#ff6f91")
+YELLOW, DIM, TEXT = th.GOLD, QColor("#8f7364"), th.CREAM
+ALERT_LONG_BG, ALERT_SHORT_BG = QColor(111, 227, 176, 70), QColor(255, 111, 145, 80)
 
 
 def dark_palette(app: QApplication):
-    app.setStyle("Fusion")
-    p = QPalette()
-    base, alt, win = QColor("#111827"), QColor("#1f2937"), QColor("#0b1220")
-    p.setColor(QPalette.ColorRole.Window, win)
-    p.setColor(QPalette.ColorRole.WindowText, TEXT)
-    p.setColor(QPalette.ColorRole.Base, base)
-    p.setColor(QPalette.ColorRole.AlternateBase, alt)
-    p.setColor(QPalette.ColorRole.ToolTipBase, alt)
-    p.setColor(QPalette.ColorRole.ToolTipText, TEXT)
-    p.setColor(QPalette.ColorRole.Text, TEXT)
-    p.setColor(QPalette.ColorRole.Button, alt)
-    p.setColor(QPalette.ColorRole.ButtonText, TEXT)
-    p.setColor(QPalette.ColorRole.Highlight, QColor("#2563eb"))
-    p.setColor(QPalette.ColorRole.HighlightedText, QColor("white"))
-    p.setColor(QPalette.ColorRole.PlaceholderText, DIM)
-    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, DIM)
-    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, DIM)
-    app.setPalette(p)
-    app.setStyleSheet("""
-        QToolBar { background:#0f172a; border:0; spacing:6px; padding:4px; }
-        QToolButton { padding:5px 10px; border-radius:4px; }
-        QToolButton:hover { background:#1e293b; }
-        QHeaderView::section { background:#1e293b; color:#e5e7eb; padding:5px; border:0;
-                               border-right:1px solid #0b1220; font-weight:bold; }
-        QTableView { gridline-color:#1f2937; selection-background-color:#1d4ed8; }
-        QStatusBar { background:#0f172a; }
-        QTabWidget::pane { border:1px solid #1f2937; }
-        QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { padding:3px; }
-    """)
+    th.apply(app)
 
 
 def make_icon(size: int = 64) -> QIcon:
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.scale(size / 64, size / 64)
-    p.setBrush(QColor("#0f172a"))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(2, 2, 60, 60, 12, 12)
-    for x, top, bot, col in ((14, 30, 48, RED), (26, 22, 40, GREEN), (38, 14, 32, GREEN)):
-        p.setBrush(col)
-        p.drawRect(x, top, 8, bot - top)
-    pen = QPen(YELLOW, 4)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(pen)
-    path = QPainterPath(QPointF(10, 50))
-    path.lineTo(24, 38)
-    path.lineTo(36, 42)
-    path.lineTo(54, 16)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawPath(path)
-    p.end()
-    return QIcon(pm)
+    return th.make_donut_icon(size)
 
 
 # =============================================================================
@@ -454,31 +405,48 @@ class TimeAxis(pg.AxisItem):
         return out
 
 
+class VolumeAxis(pg.AxisItem):
+    def tickStrings(self, values, scale, spacing):
+        return [fmt_volume(v) if v > 0 else "" for v in values]
+
+
 class ChartWidget(QWidget):
     def __init__(self):
         super().__init__()
-        pg.setConfigOptions(antialias=True, background="#0b1220", foreground="#cbd5e1")
+        pg.setConfigOptions(antialias=True, background=th.CARD.name(), foreground=th.CREAM_DIM.name())
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setContentsMargins(18, 14, 18, 14)
         self.title = QLabel("Click a ticker to see its 5-minute chart")
-        self.title.setStyleSheet("font-size:14px; font-weight:bold; padding:4px;")
+        self.title.setObjectName("chartTitle")
+        self.title.setStyleSheet("font-size:15px; font-weight:800; padding:2px 4px 6px 4px;")
+        self.title.setWordWrap(True)
         lay.addWidget(self.title)
         self.glw = pg.GraphicsLayoutWidget()
+        self.glw.setBackground(th.CARD)
+        self.glw.setStyleSheet("border:0;")
         lay.addWidget(self.glw)
         self.ax_price, self.ax_vol = TimeAxis(orientation="bottom"), TimeAxis(orientation="bottom")
         self.price = self.glw.addPlot(row=0, col=0, axisItems={"bottom": self.ax_price})
-        self.vol = self.glw.addPlot(row=1, col=0, axisItems={"bottom": self.ax_vol})
+        self.vol = self.glw.addPlot(row=1, col=0, axisItems={"bottom": self.ax_vol,
+                                                              "right": VolumeAxis(orientation="right")})
         self.glw.ci.layout.setRowStretchFactor(0, 4)
         self.glw.ci.layout.setRowStretchFactor(1, 1)
         self.vol.setXLink(self.price)
+        axis_pen = pg.mkPen(th.CARD_EDGE.lighter(130))
         for plt in (self.price, self.vol):
-            plt.showGrid(x=True, y=True, alpha=0.15)
+            plt.showGrid(x=False, y=True, alpha=0.12)
             plt.setMouseEnabled(x=True, y=False)
+            plt.getViewBox().setBackgroundColor(th.CHOC)
+            for ax in ("right", "bottom", "left"):
+                plt.getAxis(ax).setPen(axis_pen)
+                plt.getAxis(ax).setTextPen(pg.mkPen(th.CREAM_DIM))
+                plt.getAxis(ax).setStyle(tickFont=th.font(8.5, QFont.Weight.Bold))
         self.price.showAxis("right")
         self.price.hideAxis("left")
         self.vol.showAxis("right")
         self.vol.hideAxis("left")
-        self.legend = self.price.addLegend(offset=(10, 10), labelTextColor="#cbd5e1")
+        self.legend = self.price.addLegend(offset=(10, 10), labelTextColor=th.CREAM.name(),
+                                           brush=pg.mkBrush(36, 22, 15, 200), pen=pg.mkPen(th.CARD_EDGE))
 
     def clear(self, msg="Click a ticker to see its 5-minute chart"):
         self.price.clear()
@@ -510,7 +478,7 @@ class ChartWidget(QWidget):
             if mask.any():
                 xs = x[mask]
                 region = pg.LinearRegionItem(values=(xs[0] - 0.5, xs[-1] + 0.5), movable=False,
-                                             brush=pg.mkBrush(148, 163, 184, 22))
+                                             brush=pg.mkBrush(195, 155, 255, 12))
                 region.setZValue(-10)
                 for line in region.lines:
                     line.setPen(pg.mkPen(None))
@@ -524,8 +492,8 @@ class ChartWidget(QWidget):
         ind = df[((dates < ref) & reg_all) | ((dates == ref) & (mins >= eng.PRE_OPEN) & (mins < eng.AH_CLOSE))]
         ef = eng.ema(ind["Close"], eng.EMA_FAST).reindex(day.index).to_numpy()
         es = eng.ema(ind["Close"], eng.EMA_SLOW).reindex(day.index).to_numpy()
-        self.price.plot(x, ef, pen=pg.mkPen("#38bdf8", width=1.5), name=f"EMA {eng.EMA_FAST}")
-        self.price.plot(x, es, pen=pg.mkPen("#e879f9", width=1.5), name=f"EMA {eng.EMA_SLOW}")
+        self.price.plot(x, ef, pen=pg.mkPen(th.BLUE, width=1.6), name=f"EMA {eng.EMA_FAST}")
+        self.price.plot(x, es, pen=pg.mkPen(th.PURPLE, width=1.6), name=f"EMA {eng.EMA_SLOW}")
 
         # VWAP (anchored at 4:00 for pre-market, reset at 9:30)
         first = True
@@ -533,7 +501,7 @@ class ChartWidget(QWidget):
             seg = day[mask]
             vw = eng.vwap_series(seg) if not seg.empty else None
             if vw is not None:
-                self.price.plot(x[mask], vw.to_numpy(), pen=pg.mkPen("#f59e0b", width=2),
+                self.price.plot(x[mask], vw.to_numpy(), pen=pg.mkPen(th.PINK, width=2.4),
                                 name="VWAP" if first else None)
                 first = False
 
@@ -543,18 +511,21 @@ class ChartWidget(QWidget):
             if orb_mask.any() and (reg_mask & ~orb_mask).any():
                 orh, orl = h[orb_mask].max(), lo[orb_mask].min()
                 x0, x1 = x[orb_mask][0], x[reg_mask][-1]
-                dash = pg.mkPen("#a3e635", width=1, style=Qt.PenStyle.DashLine)
+                dash = pg.mkPen(th.CREAM_DIM, width=1.2, style=Qt.PenStyle.DashLine)
                 self.price.plot([x0, x1], [orh, orh], pen=dash, name="Opening range")
                 self.price.plot([x0, x1], [orl, orl], pen=dash)
 
         if np.isfinite(bl.prev_close):
             line = pg.InfiniteLine(pos=bl.prev_close, angle=0,
-                                   pen=pg.mkPen("#94a3b8", width=1, style=Qt.PenStyle.DotLine),
-                                   label="prev close {value:.2f}",
-                                   labelOpts={"position": 0.93, "color": "#94a3b8"})
+                                   pen=pg.mkPen(th.GOLD, width=1.6, style=Qt.PenStyle.DashLine))
             self.price.addItem(line)
+            tag = pg.TextItem(f" Prev close ${bl.prev_close:,.2f} ", color="#2a1a10",
+                              fill=pg.mkBrush(th.GOLD), anchor=(0, 1.15))
+            tag.setFont(th.font(8.5, QFont.Weight.Black))
+            tag.setPos(x[0], bl.prev_close)
+            self.price.addItem(tag)
 
-        brushes = [pg.mkBrush(34, 197, 94, 150) if cc >= oo else pg.mkBrush(239, 68, 68, 150)
+        brushes = [pg.mkBrush(111, 227, 176, 160) if cc >= oo else pg.mkBrush(255, 111, 145, 160)
                    for oo, cc in zip(o, c)]
         self.vol.addItem(pg.BarGraphItem(x=x, height=v, width=0.7, brushes=brushes, pen=pg.mkPen(None)))
 
@@ -567,13 +538,17 @@ class ChartWidget(QWidget):
         self.vol.setYRange(0, float(np.nanmax(v)) * 1.1 if np.nanmax(v) > 0 else 1, padding=0)
 
         rv = "n/a" if res.rvol is None else f"{res.rvol:.2f}x"
-        col = "#22c55e" if res.bias == "LONG" else "#ef4444"
+        col = th.MINT.name() if res.bias == "LONG" else th.PINK.name()
+        chg_col = th.MINT.name() if (res.day_chg or 0) >= 0 else th.PINK.name()
+        dim = th.CREAM_DIM.name()
         self.title.setText(
-            f"<b>{res.ticker}</b> <span style='color:#94a3b8'>{name if name != res.ticker else ''}</span>"
-            f" &nbsp; ${res.price:,.2f} &nbsp; {fmt_pct(res.day_chg)} &nbsp;|&nbsp; "
-            f"Score <b>{res.score}</b> <span style='color:{col}'><b>{res.bias}</b></span> &nbsp;|&nbsp; "
-            f"Vol {fmt_volume(res.volume)} &nbsp;|&nbsp; RVOL {rv} &nbsp;|&nbsp; {ref:%a %b %d} &nbsp;|&nbsp; "
-            f"<span style='color:#94a3b8'>{result_flags(res)}</span>")
+            f"<span style='font-family:{th.DISPLAY_FONT}; font-size:24px; font-weight:700'>{res.ticker}</span>"
+            f" <span style='color:{dim}'>&nbsp;{name if name != res.ticker else ''}</span>"
+            f" &nbsp; <span style='font-family:{th.DISPLAY_FONT}; font-size:20px'>${res.price:,.2f}</span>"
+            f" <span style='color:{chg_col}; font-size:16px'>&nbsp;{fmt_pct(res.day_chg)}</span>"
+            f" &nbsp; <span style='color:{col}'>Score {res.score} {res.bias}</span>"
+            f"<br><span style='color:{dim}'>Vol {fmt_volume(res.volume)} &nbsp;&#183;&nbsp; RVOL {rv}"
+            f" &nbsp;&#183;&nbsp; {ref:%a %b %d} &nbsp;&#183;&nbsp; {result_flags(res)}</span>")
 
 
 # =============================================================================
@@ -625,6 +600,7 @@ SETTINGS_SPEC = {
         ("ALPACA_API_SECRET", "Alpaca API secret", "secret"),
         ("POLYGON_API_KEY", "Polygon API key", "secret"),
         ("REFRESH_SECONDS", "Refresh every (seconds)", "int", 10, 3600, 5),
+        ("BANNER_TITLE", "Banner title", "str"),
         ("MINIMIZE_TO_TRAY", "Keep running in the system tray when closed", "bool"),
         ("CHECK_UPDATES", "Check for updates automatically", "bool"),
         ("AUTO_INSTALL_UPDATES", "Install updates automatically while the market is closed", "bool"),
@@ -683,7 +659,7 @@ class SettingsDialog(QDialog):
                     "<b>+</b>, and subscribe to the topic above. Anyone who knows the topic name can "
                     "read it, so keep the random name.")
                 info.setWordWrap(True)
-                info.setStyleSheet("color:#94a3b8;")
+                info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
                 form.addRow(info)
             if tab_name == "Market scan":
                 info = QLabel(
@@ -694,13 +670,13 @@ class SettingsDialog(QDialog):
                     "limits; 50-120 works well. ETFs and OTC stocks are excluded "
                     "(add ETFs like SPY to your watchlist and tick the box above).")
                 info.setWordWrap(True)
-                info.setStyleSheet("color:#94a3b8;")
+                info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
                 form.addRow(info)
             if tab_name == "Data && App":
                 info = QLabel("API keys are stored on this PC in settings.json. Only needed for "
                               "Alpaca or Polygon; yfinance needs no key.")
                 info.setWordWrap(True)
-                info.setStyleSheet("color:#94a3b8;")
+                info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
                 form.addRow(info)
             tabs.addTab(page, tab_name)
 
@@ -1037,63 +1013,75 @@ class MainWindow(QMainWindow):
         self.worker.include_watchlist = self.settings["MARKET_INCLUDE_WATCHLIST"]
 
     def _build_ui(self):
-        tb = QToolBar("Main")
-        tb.setMovable(False)
-        self.addToolBar(tb)
-        self.act_pause = QAction("Pause", self)
-        self.act_pause.triggered.connect(self.toggle_pause)
-        act_scan = QAction("Scan now", self)
-        act_scan.setShortcut("F5")
-        act_scan.triggered.connect(self.scan_now)
-        act_settings = QAction("Settings", self)
-        act_settings.triggered.connect(self.open_settings)
-        act_watch = QAction("Watchlist", self)
-        act_watch.triggered.connect(self.open_watchlist)
-        act_hist = QAction("Alert history", self)
-        act_hist.triggered.connect(lambda: HistoryDialog(self).exec())
-        act_folder = QAction("Data folder", self)
-        act_folder.triggered.connect(self.open_data_folder)
-        act_upd = QAction("Check for updates", self)
-        act_upd.triggered.connect(lambda: self.check_updates(manual=True))
-        tb.addWidget(QLabel("  Scan: "))
-        self.universe_box = QComboBox()
-        self.universe_box.addItem("Entire market", "market")
-        self.universe_box.addItem("My watchlist", "watchlist")
-        self.universe_box.setCurrentIndex(0 if self.settings["UNIVERSE"] == "market" else 1)
-        self.universe_box.currentIndexChanged.connect(self.on_universe_changed)
-        tb.addWidget(self.universe_box)
-        tb.addSeparator()
-        for a in (self.act_pause, act_scan, act_settings, act_watch, act_hist, act_folder, act_upd):
-            tb.addAction(a)
+        root = th.SprinkleBackground()
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(26, 0, 26, 8)
+        outer.setSpacing(10)
 
-        top = QWidget()
-        tl = QVBoxLayout(top)
-        tl.setContentsMargins(6, 6, 6, 0)
-        bar = QHBoxLayout()
-        self.session_lbl = QLabel()
-        self.session_lbl.setStyleSheet("padding:4px 10px; border-radius:4px; font-weight:bold; color:white;")
+        self.banner = th.Banner(self.settings.get("BANNER_TITLE") or "Stock Scanner",
+                                "Fresh day-trade setups, baked every minute")
+        outer.addWidget(self.banner)
+
+        # control row: segmented universe toggle, pill buttons, session pill
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.universe_toggle = th.Segmented([("Entire market", "market"), ("My watchlist", "watchlist")],
+                                            self.settings["UNIVERSE"])
+        self.universe_toggle.changed.connect(self.on_universe_changed)
+        row.addWidget(self.universe_toggle)
+        row.addSpacing(6)
+        self.act_pause = th.pill_button("Pause")
+        self.act_pause.clicked.connect(self.toggle_pause)
+        scan_btn = th.pill_button("Scan now")
+        scan_btn.setShortcut("F5")
+        scan_btn.clicked.connect(self.scan_now)
+        for text, fn in (("Settings", self.open_settings), ("Watchlist", self.open_watchlist),
+                         ("Alert history", lambda: HistoryDialog(self).exec()),
+                         ("Data folder", self.open_data_folder),
+                         ("Check for updates", lambda: self.check_updates(manual=True))):
+            b = th.pill_button(text)
+            b.clicked.connect(fn)
+            setattr(self, "btn_" + text.lower().replace(" ", "_"), b)
+        for b in (self.act_pause, scan_btn, self.btn_settings, self.btn_watchlist,
+                  self.btn_alert_history, self.btn_data_folder, self.btn_check_for_updates):
+            row.addWidget(b)
+        self.update_btn = th.pill_button("", accent=True)
+        self.update_btn.clicked.connect(self.on_update_button)
+        self.update_btn.hide()
+        row.addSpacing(6)
+        row.addWidget(self.update_btn)
+        row.addStretch()
         self.clock_lbl = QLabel()
-        self.clock_lbl.setStyleSheet("font-size:13px; padding-left:8px;")
+        self.clock_lbl.setObjectName("dim")
+        self.session_lbl = QLabel()
+        self.session_lbl.setObjectName("sessionPill")
+        row.addWidget(self.clock_lbl)
+        row.addWidget(self.session_lbl)
+        outer.addLayout(row)
+
+        # setups card
+        table_card = th.Card()
+        tl = QVBoxLayout(table_card)
+        tl.setContentsMargins(20, 14, 20, 12)
+        head = QHBoxLayout()
+        title = QLabel("Today's freshest setups")
+        title.setObjectName("cardTitle")
+        self.count_lbl = QLabel()
+        self.count_lbl.setObjectName("cardBadge")
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Filter ticker...")
-        self.search.setMaximumWidth(180)
+        self.search.setPlaceholderText("Find a ticker...")
+        self.search.setMaximumWidth(190)
         self.show_failed = QCheckBox("Show tickers that fail filters")
         self.show_failed.setChecked(self.settings["SHOW_FAILED"])
         self.show_failed.toggled.connect(self.on_show_failed)
-        bar.addWidget(self.session_lbl)
-        bar.addWidget(self.clock_lbl)
-        self.update_btn = QPushButton()
-        self.update_btn.setStyleSheet("QPushButton { background:#b45309; color:white; font-weight:bold; "
-                                      "padding:4px 12px; border-radius:4px; border:0; } "
-                                      "QPushButton:hover { background:#d97706; }")
-        self.update_btn.clicked.connect(self.on_update_button)
-        self.update_btn.hide()
-        bar.addSpacing(12)
-        bar.addWidget(self.update_btn)
-        bar.addStretch()
-        bar.addWidget(self.show_failed)
-        bar.addWidget(self.search)
-        tl.addLayout(bar)
+        head.addWidget(title)
+        head.addSpacing(10)
+        head.addWidget(self.count_lbl)
+        head.addStretch()
+        head.addWidget(self.show_failed)
+        head.addSpacing(8)
+        head.addWidget(self.search)
+        tl.addLayout(head)
 
         self.model = ResultsModel()
         self.proxy = QSortFilterProxyModel(self)
@@ -1109,30 +1097,43 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(26)
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.score_delegate = th.ScoreDelegate(lambda: eng.ALERT_SCORE, self.table)
+        self.bias_delegate = th.BiasDelegate(self.table)
+        self.table.setItemDelegate(th.GlazeDelegate(self.table))
+        self.table.setItemDelegateForColumn(C_SCORE, self.score_delegate)
+        self.table.setItemDelegateForColumn(C_BIAS, self.bias_delegate)
         hh = self.table.horizontalHeader()
+        hh.setHighlightSections(False)
         for i in range(len(COLS)):
             hh.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(C_FLAG, QHeaderView.ResizeMode.Stretch)
         self.table.selectionModel().currentRowChanged.connect(self.on_row_selected)
         tl.addWidget(self.table)
 
+        chart_card = th.Card()
+        cl = QVBoxLayout(chart_card)
+        cl.setContentsMargins(2, 2, 2, 2)
         self.chart = ChartWidget()
+        cl.addWidget(self.chart)
+
         self.splitter = QSplitter(Qt.Orientation.Vertical)
-        self.splitter.addWidget(top)
-        self.splitter.addWidget(self.chart)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(table_card)
+        self.splitter.addWidget(chart_card)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 2)
-        self.setCentralWidget(self.splitter)
+        outer.addWidget(self.splitter, 1)
+        self.setCentralWidget(root)
 
         sb = QStatusBar()
+        sb.setSizeGripEnabled(False)
         self.setStatusBar(sb)
         self.status_lbl = QLabel("Starting...")
-        self.count_lbl = QLabel()
-        self.count_lbl.setStyleSheet("font-weight:bold; color:#facc15; padding-right:8px;")
         sb.addWidget(self.status_lbl, 1)
-        sb.addPermanentWidget(self.count_lbl)
         self.tick()
 
     def _build_tray(self):
@@ -1281,7 +1282,7 @@ class MainWindow(QMainWindow):
         if self.show_failed.isChecked():
             rows = rows + sorted([r for r in good if not r.passed], key=lambda r: -r.score)
         self.model.set_rows(list(enumerate(rows, 1)), self.new_alerts, eng.ALERT_SCORE, self.names)
-        self.count_lbl.setText(f"{len(passed)} setups pass filters")
+        self.count_lbl.setText(f"{len(passed)} fresh" if passed else "nothing fresh yet")
         if self.selected_ticker:
             for i, (_, r) in enumerate(self.model.rows):
                 if r.ticker == self.selected_ticker:
@@ -1318,10 +1319,7 @@ class MainWindow(QMainWindow):
     def tick(self):
         now = datetime.now(eng.ET)
         session = eng.market_session(now)
-        self.session_lbl.setText(f" {session} ")
-        self.session_lbl.setStyleSheet(
-            f"padding:4px 10px; border-radius:4px; font-weight:bold; color:white; "
-            f"background:{SESSION_COLORS[session]};")
+        self.session_lbl.setText(f"<span style='color:{th.SESSION_DOTS[session]}'>&#9679;</span>&nbsp; {session}")
         self.clock_lbl.setText(f"{now:%a %b %d  %H:%M:%S} ET")
         if session == "CLOSED":
             self.maybe_auto_install(session)
@@ -1355,8 +1353,10 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("   |   ".join(parts))
 
     # ---------- actions ----------
-    def on_universe_changed(self, _index):
-        self.settings["UNIVERSE"] = self.universe_box.currentData()
+    def on_universe_changed(self, value):
+        if value == self.settings["UNIVERSE"]:
+            return
+        self.settings["UNIVERSE"] = value
         save_settings(self.settings)
         self.sync_worker()
         self.prev_alerts = set()                      # fresh universe, fresh alerts
@@ -1517,6 +1517,7 @@ class MainWindow(QMainWindow):
                 self.pending_rebuild = True
             else:
                 self.build_scanner()
+        self.banner.set_title(self.settings.get("BANNER_TITLE"))
         self.next_scan_at = time.monotonic()            # rescan with new settings
         self.refresh_table()
 
