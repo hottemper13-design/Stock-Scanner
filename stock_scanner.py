@@ -97,6 +97,22 @@ MARKET_MIN_DAY_VOLUME = 500_000       # shares traded today (regular session)
 MARKET_PREMARKET_UNIVERSE = 1000      # most-liquid stocks checked for pre-market gaps
 MARKET_EXCHANGES = ["NMS", "NGM", "NCM", "NYQ", "ASE"]   # Nasdaq, NYSE, NYSE American (no OTC)
 
+# --- Strategy ---
+#   "classic": the filters above + setup score (any direction, any price)
+#   "pillars": Ross Cameron's 5 Pillars of stock selection (low-float momentum longs)
+STRATEGY = "classic"
+PILLAR_MIN_PRICE = 2.00               # pillar 1: price $2 - $20 (sweet spot $5 - $10)
+PILLAR_MAX_PRICE = 20.00
+PILLAR_MIN_CHG_PCT = 10.0             # pillar 2: up at least 10% on the day
+PILLAR_MIN_RVOL = 5.0                 # pillar 3: relative volume at least 5x
+PILLAR_NEWS_HOURS = 24                # pillar 4: news catalyst published within N hours
+PILLAR_MAX_FLOAT = 20_000_000         # pillar 5: float under 20M shares ...
+PILLAR_IDEAL_FLOAT = 10_000_000       # ... ideally under 10M
+PILLAR_ALERT_MIN = 5                  # alert when this many pillars are met
+PILLAR_MIN_DAY_VOLUME = 100_000       # discovery: shares traded today
+PILLAR_MAX_SHARES_OUT = 150_000_000   # discovery pre-filter (float is always <= shares outstanding)
+NEWS_REFRESH_MINUTES = 10
+
 DEFAULT_WATCHLIST = [
     # Mega-cap tech / AI
     "NVDA", "TSLA", "AAPL", "AMD", "META", "AMZN", "MSFT", "GOOGL", "NFLX", "AVGO",
@@ -506,6 +522,16 @@ class ScanResult:
     error: str = None
     stale: bool = False
     volume: float = None                  # today's volume in the active session
+    float_shares: float = None
+    float_estimated: bool = False         # True when only shares outstanding was available
+    news_title: str = ""
+    news_url: str = ""
+    news_source: str = ""
+    news_age_h: float = None
+    pillars: int = None                   # 0-5 in pillars mode
+    pillar_checks: dict = field(default_factory=dict)
+    alert: bool = False                   # this result should trigger an alert
+    alert_key: tuple = ()
 
 
 def score_side(side, m):
@@ -658,6 +684,167 @@ def analyze(ticker: str, df: pd.DataFrame, bl: Baseline, now_et: datetime,
     res.vwap_diff, res.rsi, res.flags = vwap_diff, r_val, flags
     res.score, res.bias = max(long_s, short_s), bias
     res.passed, res.fail_reasons = not reasons, reasons
+    res.alert = res.passed and res.score >= ALERT_SCORE
+    res.alert_key = (ticker, bias)
+    return res
+
+
+# =============================================================================
+#  5 PILLARS  (float + news from Yahoo, cached)
+# =============================================================================
+def _parse_time(v):
+    """News publish time -> aware UTC datetime (handles ISO strings and epoch numbers)."""
+    if v is None:
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            return datetime.fromtimestamp(float(v), tz=timezone.utc)
+        txt = str(v).strip().replace("Z", "+00:00")
+        if txt.isdigit():
+            return datetime.fromtimestamp(int(txt), tz=timezone.utc)
+        dt = datetime.fromisoformat(txt)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def parse_news(items):
+    """yfinance news (old or new format) -> list of (published_utc, title, url, source), newest first."""
+    out = []
+    for it in items or []:
+        c = it.get("content") if isinstance(it.get("content"), dict) else it
+        title = (c.get("title") or "").strip()
+        when = _parse_time(c.get("pubDate") or c.get("displayTime") or c.get("providerPublishTime"))
+        if not title or when is None:
+            continue
+        url = ""
+        for k in ("canonicalUrl", "clickThroughUrl"):
+            if isinstance(c.get(k), dict) and c[k].get("url"):
+                url = c[k]["url"]
+                break
+        url = url or c.get("link") or ""
+        prov = c.get("provider")
+        source = (prov.get("displayName") if isinstance(prov, dict) else prov) or c.get("publisher") or ""
+        out.append((when, title, url, source))
+    out.sort(key=lambda x: x[0], reverse=True)
+    return out
+
+
+class Fundamentals:
+    """Float (cached per day, saved to disk) and latest news (cached a few minutes)."""
+
+    def __init__(self, cache_file="fundamentals_cache.json"):
+        self.cache_file = cache_file
+        self.lock = threading.Lock()
+        self.floats = {}          # ticker -> [date_iso, float_or_None, estimated]
+        self.news = {}            # ticker -> (fetched_monotonic, parsed list)
+        try:
+            import json
+            with open(cache_file, "r", encoding="utf-8") as fh:
+                self.floats = json.load(fh).get("floats", {})
+        except (OSError, ValueError):
+            pass
+
+    def _save(self):
+        try:
+            import json
+            with self.lock:
+                data = {"floats": dict(self.floats)}
+            tmp = self.cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, self.cache_file)
+        except OSError:
+            pass
+
+    def float_shares(self, ticker):
+        today = datetime.now(ET).date().isoformat()
+        with self.lock:
+            hit = self.floats.get(ticker)
+        if hit and hit[0] == today:
+            return hit[1], bool(hit[2])
+        try:
+            info = yf.Ticker(ticker).get_info() or {}
+        except Exception as exc:  # noqa: BLE001
+            if _is_rate_limit(exc):
+                raise RateLimitError(str(exc)) from exc
+            log.info("%s float lookup failed: %s", ticker, exc)
+            return (hit[1], bool(hit[2])) if hit else (None, False)
+        fl, est = info.get("floatShares"), False
+        if not fl:
+            fl, est = info.get("sharesOutstanding") or info.get("impliedSharesOutstanding"), True
+        try:
+            fl = float(fl) if fl else None
+        except (TypeError, ValueError):
+            fl = None
+        with self.lock:
+            self.floats[ticker] = [today, fl, est]
+        self._save()
+        return fl, est
+
+    def latest_news(self, ticker):
+        now = time.monotonic()
+        with self.lock:
+            hit = self.news.get(ticker)
+        if hit and now - hit[0] < NEWS_REFRESH_MINUTES * 60:
+            items = hit[1]
+        else:
+            try:
+                items = parse_news(yf.Ticker(ticker).get_news(count=8))
+            except Exception as exc:  # noqa: BLE001
+                if _is_rate_limit(exc):
+                    raise RateLimitError(str(exc)) from exc
+                log.info("%s news lookup failed: %s", ticker, exc)
+                items = hit[1] if hit else []
+            with self.lock:
+                self.news[ticker] = (now, items)
+        return items[0] if items else None
+
+
+def fmt_shares(v):
+    if v is None:
+        return "n/a"
+    for div, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if v >= div:
+            return f"{v / div:.1f}{suf}"
+    return f"{v:.0f}"
+
+
+def apply_pillars(res: ScanResult, fund: Fundamentals) -> ScanResult:
+    """Grade a result on the 5 Pillars and decide whether it's shown / alerted."""
+    chg = res.day_chg or 0.0
+    p_price = res.price is not None and PILLAR_MIN_PRICE <= res.price <= PILLAR_MAX_PRICE
+    p_chg = chg >= PILLAR_MIN_CHG_PCT
+    p_rvol = res.rvol is not None and res.rvol >= PILLAR_MIN_RVOL
+    near = p_price and chg >= PILLAR_MIN_CHG_PCT / 2        # worth the float/news lookups
+    p_news = p_float = False
+    if near:
+        fl, est = fund.float_shares(res.ticker)
+        res.float_shares, res.float_estimated = fl, est
+        p_float = fl is not None and fl <= PILLAR_MAX_FLOAT
+        item = fund.latest_news(res.ticker)
+        if item:
+            when, title, url, source = item
+            age = (datetime.now(timezone.utc) - when).total_seconds() / 3600
+            res.news_title, res.news_url, res.news_source, res.news_age_h = title, url, source, max(age, 0.0)
+            p_news = age <= PILLAR_NEWS_HOURS
+    res.pillar_checks = {"price": p_price, "change": p_chg, "rvol": p_rvol, "news": p_news, "float": p_float}
+    res.pillars = sum(res.pillar_checks.values())
+
+    extra = []
+    if p_news:
+        age = res.news_age_h
+        when = f"{age * 60:.0f}m" if age < 1 else f"{age:.0f}h"
+        extra.append(f"NEWS {when}: {res.news_title[:70]}")
+    if res.float_shares is not None:
+        tag = "Ultra-low float" if res.float_shares <= PILLAR_IDEAL_FLOAT else "Float"
+        extra.append(f"{tag} {fmt_shares(res.float_shares)}{'*' if res.float_estimated else ''}")
+    res.flags = extra + res.flags
+
+    res.passed = near
+    res.fail_reasons = [k for k, ok in res.pillar_checks.items() if not ok]
+    res.alert = res.pillars >= PILLAR_ALERT_MIN
+    res.alert_key = (res.ticker, "5P")
     return res
 
 
@@ -705,6 +892,13 @@ def _screen_pages(query, sort_field, max_rows, sort_asc=False):
 
 
 def _base_filters():
+    if STRATEGY == "pillars":
+        # small caps: wider price band so stocks crossing $2 / $20 aren't missed; no avg-volume
+        # floor (low-float runners usually trade little until their news day)
+        return [yf.EquityQuery("eq", ["region", "us"]),
+                yf.EquityQuery("is-in", ["exchange"] + list(MARKET_EXCHANGES)),
+                yf.EquityQuery("btwn", ["intradayprice", PILLAR_MIN_PRICE * 0.75, PILLAR_MAX_PRICE * 1.25]),
+                yf.EquityQuery("lt", ["totalsharesoutstanding", PILLAR_MAX_SHARES_OUT])]
     return [yf.EquityQuery("eq", ["region", "us"]),
             yf.EquityQuery("is-in", ["exchange"] + list(MARKET_EXCHANGES)),
             yf.EquityQuery("btwn", ["intradayprice", MIN_PRICE, MAX_PRICE]),
@@ -742,11 +936,19 @@ def discover_market(session: str, top_n: int = None):
     """Return (candidates, info) for the whole US market, best movers first."""
     top_n = top_n or MARKET_TOP_N
     base = _base_filters()
+    pillars = STRATEGY == "pillars"
+    lo_price, hi_price = ((PILLAR_MIN_PRICE * 0.75, PILLAR_MAX_PRICE * 1.25) if pillars
+                          else (MIN_PRICE, MAX_PRICE))
+    min_move = PILLAR_MIN_CHG_PCT / 2 if pillars else MIN_INTRADAY_CHG_PCT
+
+    def moving_enough(chg):
+        return chg >= min_move if pillars else abs(chg) >= min_move    # pillars: gainers only
 
     if session == "PRE-MARKET":
         # Yahoo can't filter on pre-market change, so pull the most liquid stocks and
         # rank them by their pre-market move from the returned quotes.
-        quotes, total = _screen_pages(yf.EquityQuery("and", base), "avgdailyvol3m",
+        quotes, total = _screen_pages(yf.EquityQuery("and", base),
+                                      "dayvolume" if pillars else "avgdailyvol3m",
                                       MARKET_PREMARKET_UNIVERSE)
         cands = []
         for q in quotes:
@@ -761,7 +963,7 @@ def discover_market(session: str, top_n: int = None):
             c.chg, c.price = pm, pm_price or c.price
             c.volume = _num(q, "preMarketVolume") or 0.0
             cands.append(c)
-        movers = [c for c in cands if abs(c.chg) >= MIN_GAP_PCT / 2]
+        movers = [c for c in cands if (moving_enough(c.chg) if pillars else abs(c.chg) >= MIN_GAP_PCT / 2)]
         if movers:
             for c in movers:                        # pre-market volume is rarely reported
                 c.activity = abs(c.chg) * np.log10(max(c.avg_volume * c.price, 10.0))
@@ -773,21 +975,31 @@ def discover_market(session: str, top_n: int = None):
                         "checked": len(quotes), "found": len(liquid), "total": total}
 
     try:
-        moving = yf.EquityQuery("or", [
-            yf.EquityQuery("gt", ["percentchange", MIN_INTRADAY_CHG_PCT]),
-            yf.EquityQuery("lt", ["percentchange", -MIN_INTRADAY_CHG_PCT])])
-        q = yf.EquityQuery("and", base + [
-            yf.EquityQuery("gt", ["dayvolume", MARKET_MIN_DAY_VOLUME]), moving])
-        quotes, total = _screen_pages(q, "dayvolume", 500)
-        quotes += _screen_pages(q, "percentchange", 250)[0]
-        quotes += _screen_pages(q, "percentchange", 250, sort_asc=True)[0]
-        source = "Yahoo screener (entire US market)"
+        if pillars:
+            q = yf.EquityQuery("and", base + [
+                yf.EquityQuery("gt", ["dayvolume", PILLAR_MIN_DAY_VOLUME]),
+                yf.EquityQuery("gt", ["percentchange", min_move])])
+            quotes, total = _screen_pages(q, "percentchange", 500)
+            quotes += _screen_pages(q, "dayvolume", 250)[0]
+            source = "Yahoo screener (US small-cap gainers)"
+        else:
+            moving = yf.EquityQuery("or", [
+                yf.EquityQuery("gt", ["percentchange", MIN_INTRADAY_CHG_PCT]),
+                yf.EquityQuery("lt", ["percentchange", -MIN_INTRADAY_CHG_PCT])])
+            q = yf.EquityQuery("and", base + [
+                yf.EquityQuery("gt", ["dayvolume", MARKET_MIN_DAY_VOLUME]), moving])
+            quotes, total = _screen_pages(q, "dayvolume", 500)
+            quotes += _screen_pages(q, "percentchange", 250)[0]
+            quotes += _screen_pages(q, "percentchange", 250, sort_asc=True)[0]
+            source = "Yahoo screener (entire US market)"
     except RateLimitError:
         raise
     except Exception as exc:  # noqa: BLE001  -> fall back to Yahoo's predefined lists
         log.warning("custom screener failed (%s); using predefined screens", exc)
         quotes, total = [], 0
-        for name in ("most_actives", "day_gainers", "day_losers", "small_cap_gainers"):
+        names = (("small_cap_gainers", "day_gainers", "aggressive_small_caps") if pillars
+                 else ("most_actives", "day_gainers", "day_losers", "small_cap_gainers"))
+        for name in names:
             try:
                 quotes += (yf.screen(name, count=250).get("quotes") or [])
             except Exception as exc2:  # noqa: BLE001
@@ -799,7 +1011,7 @@ def discover_market(session: str, top_n: int = None):
     uniq = {}
     for q in quotes:
         c = _to_candidate(q)
-        if c and MIN_PRICE <= c.price <= MAX_PRICE and abs(c.chg) >= MIN_INTRADAY_CHG_PCT:
+        if c and lo_price <= c.price <= hi_price and moving_enough(c.chg):
             uniq[c.ticker] = c
     ranked = _rank(list(uniq.values()), top_n)
     return ranked, {"source": source, "checked": len(quotes), "found": len(uniq),
@@ -810,9 +1022,10 @@ def discover_market(session: str, top_n: int = None):
 #  SCANNER ENGINE
 # =============================================================================
 class Scanner:
-    def __init__(self, provider: DataProvider, tickers: list):
+    def __init__(self, provider: DataProvider, tickers: list, fundamentals: "Fundamentals" = None):
         self.provider = provider
         self.tickers = tickers
+        self.fundamentals = fundamentals or Fundamentals()
         self.baselines = {}
         self.empty_counts = {}
         self.dropped = set()
@@ -837,6 +1050,8 @@ class Scanner:
                 if df.index[-1].date() != bl.ref_date:      # new trading day -> rebuild
                     df, bl = self._load(t)
             res = analyze(t, df, bl, now_et, session)
+            if STRATEGY == "pillars":
+                res = apply_pillars(res, self.fundamentals)
             with self.lock:
                 self.empty_counts[t] = 0
             return res
@@ -945,7 +1160,7 @@ def build_view(st: ViewState):
     rows = passed + (sorted([r for r in good if not r.passed], key=lambda r: -r.score)
                      if SHOW_ALL_TICKERS else [])
     for i, r in enumerate(rows[:MAX_ROWS], 1):
-        is_new = (r.ticker, r.bias) in st.new_alerts
+        is_new = r.alert_key in st.new_alerts
         row_style = None
         if is_new:
             row_style = "bold black on bright_green" if r.bias == "LONG" else "bold white on red"
@@ -1000,10 +1215,15 @@ def main():
     ap.add_argument("--interval", type=int, default=REFRESH_SECONDS, help="refresh seconds")
     ap.add_argument("--provider", default=DATA_PROVIDER, choices=["yfinance", "alpaca", "polygon"])
     ap.add_argument("--once", action="store_true", help="run a single scan and exit")
+    ap.add_argument("--pillars", action="store_true",
+                    help="use Ross Cameron's 5 Pillars (price $2-20, up 10%%+, RVOL 5x+, news, low float)")
     ap.add_argument("--market", action="store_true",
                     help="scan the entire US market (top movers); --watchlist adds your tickers")
     args = ap.parse_args()
 
+    global STRATEGY
+    if args.pillars:
+        STRATEGY = "pillars"
     tickers = [] if args.market else list(DEFAULT_WATCHLIST)
     if args.watchlist:
         try:
@@ -1037,13 +1257,12 @@ def main():
                 scanner.tickers = base_tickers or list(DEFAULT_WATCHLIST)
                 market_note = f"Market screener unavailable ({type(exc).__name__}); scanning watchlist."
         results, stats = scanner.scan()
-        current = {(r.ticker, r.bias) for r in results
-                   if not r.error and r.passed and r.score >= ALERT_SCORE}
+        current = {r.alert_key for r in results if not r.error and r.alert}
         new = current - prev_alerts
         prev_alerts = current
         st.results, st.stats, st.new_alerts = results, stats, new
-        for tk, bias in sorted(new):
-            st.alert_log.appendleft(f"{stats['when']:%H:%M} {tk} {bias}")
+        for tk, tag in sorted(new):
+            st.alert_log.appendleft(f"{stats['when']:%H:%M} {tk} {'5/5 pillars' if tag == '5P' else tag}")
         st.warnings = [market_note] if market_note else []
         if stats["rate_limited"] and stats["rate_limited"] >= max(3, stats["scanned"] // 4):
             backoff = min(backoff * 2, 8)

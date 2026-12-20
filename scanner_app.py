@@ -95,14 +95,14 @@ import theme as th                                             # noqa: E402
 import updater as upd                                          # noqa: E402
 
 APP_NAME = "Stock Scanner"
-APP_VERSION = "1.3.2"                    # stamped from the git tag by the release build
+APP_VERSION = "1.4.0"                    # stamped from the git tag by the release build
 UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
 UPDATE_CHECK_HOURS = 6
 STATE_FILE = DATA_DIR / "state.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 HISTORY_FILE = DATA_DIR / "alert_history.csv"
-HISTORY_FIELDS = ["time_et", "session", "ticker", "bias", "score", "price", "pct_chg",
-                  "gap_pct", "rvol", "vwap_diff_pct", "rsi", "flags"]
+HISTORY_FIELDS = ["time_et", "session", "strategy", "ticker", "pillars", "bias", "score", "price",
+                  "pct_chg", "gap_pct", "rvol", "float", "vwap_diff_pct", "rsi", "news", "flags"]
 
 # =============================================================================
 #  SETTINGS
@@ -125,12 +125,17 @@ DEFAULTS = {
     "WATCHLIST": list(eng.DEFAULT_WATCHLIST),
     "CHECK_UPDATES": True, "AUTO_INSTALL_UPDATES": True, "UPDATE_REPO": "",
     "BANNER_TITLE": "Stock Scanner", "SKIPPED_UPDATE": "",
+    "STRATEGY": "pillars", "PILLAR_MIN_PRICE": 2.0, "PILLAR_MAX_PRICE": 20.0, "PILLAR_MIN_CHG_PCT": 10.0,
+    "PILLAR_MIN_RVOL": 5.0, "PILLAR_NEWS_HOURS": 24, "PILLAR_MAX_FLOAT": 20_000_000,
+    "PILLAR_IDEAL_FLOAT": 10_000_000, "PILLAR_ALERT_MIN": 5,
 }
 ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADAY_CHG_PCT",
                "MIN_AVG_DAILY_VOLUME", "REQUIRE_RVOL_IN_PREMARKET", "EMA_FAST", "EMA_SLOW",
                "RSI_PERIOD", "RSI_OVERBOUGHT", "RSI_OVERSOLD", "ORB_MINUTES", "ALERT_SCORE",
                "ALPACA_API_KEY", "ALPACA_API_SECRET", "POLYGON_API_KEY",
-               "MARKET_TOP_N", "MARKET_MIN_DAY_VOLUME", "MARKET_PREMARKET_UNIVERSE"]
+               "MARKET_TOP_N", "MARKET_MIN_DAY_VOLUME", "MARKET_PREMARKET_UNIVERSE",
+               "STRATEGY", "PILLAR_MIN_PRICE", "PILLAR_MAX_PRICE", "PILLAR_MIN_CHG_PCT", "PILLAR_MIN_RVOL",
+               "PILLAR_NEWS_HOURS", "PILLAR_MAX_FLOAT", "PILLAR_IDEAL_FLOAT", "PILLAR_ALERT_MIN"]
 
 
 def load_settings() -> dict:
@@ -289,10 +294,13 @@ def make_icon(size: int = 64) -> QIcon:
 # =============================================================================
 #  RESULTS TABLE MODEL
 # =============================================================================
-COLS = ["Rank", "Ticker", "Price", "% Chg", "Gap %", "Volume", "RVOL", "VWAP Diff", "RSI",
-        "Setup / Catalyst Flag", "Score", "Bias"]
-NUMERIC_COLS = {0, 2, 3, 4, 5, 6, 7, 8, 10}
-C_RANK, C_TICK, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_VWAP, C_RSI, C_FLAG, C_SCORE, C_BIAS = range(12)
+COLS = ["Rank", "Ticker", "Pillars", "Price", "% Chg", "Gap %", "Volume", "RVOL", "Float", "VWAP Diff",
+        "RSI", "Setup / Catalyst Flag", "Score", "Bias"]
+(C_RANK, C_TICK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_FLOAT, C_VWAP, C_RSI, C_FLAG,
+ C_SCORE, C_BIAS) = range(14)
+NUMERIC_COLS = {C_RANK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_FLOAT, C_VWAP, C_RSI, C_SCORE}
+PILLAR_NAMES = [("price", "Price $2-$20"), ("change", "Up 10%+ today"), ("rvol", "Relative volume 5x+"),
+                ("news", "News catalyst"), ("float", "Low float")]
 
 
 def fmt_volume(v):
@@ -330,20 +338,27 @@ class ResultsModel(QAbstractTableModel):
         return None
 
     def _raw(self, rank, r, c):
-        return [rank, r.ticker, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.vwap_diff, r.rsi,
-                result_flags(r), r.score, r.bias][c]
+        pill = None if r.pillars is None else r.pillars + min(max(r.day_chg or 0, -999), 999) / 1000
+        return [rank, r.ticker, pill, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.float_shares,
+                r.vwap_diff, r.rsi, result_flags(r), r.score, r.bias][c]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         rank, r = self.rows[index.row()]
         c = index.column()
-        is_new = (r.ticker, r.bias) in self.new_alerts
+        is_new = r.alert_key in self.new_alerts
+        if role == Qt.ItemDataRole.UserRole + 1 and c == C_PILL:
+            return [r.pillar_checks.get(k, False) for k, _ in PILLAR_NAMES] if r.pillar_checks else None
         v = self._raw(rank, r, c)
 
         if role == Qt.ItemDataRole.DisplayRole:
             if c == C_TICK:
                 return r.ticker + ("  \u2605" if is_new else "")
+            if c == C_PILL:
+                return ""
+            if c == C_FLOAT:
+                return "n/a" if v is None else eng.fmt_shares(v) + ("*" if r.float_estimated else "")
             if v is None:
                 return "n/a"
             if c == C_PRICE:
@@ -395,6 +410,13 @@ class ResultsModel(QAbstractTableModel):
                 return result_flags(r)
             if c == C_TICK:
                 return self.names.get(r.ticker, r.ticker)
+            if c == C_PILL and r.pillar_checks:
+                lines = [("\u2714 " if r.pillar_checks.get(k) else "\u2718 ") + label for k, label in PILLAR_NAMES]
+                if r.news_title:
+                    lines.append(f"\nLatest news ({r.news_source}, {r.news_age_h:.0f}h ago):\n{r.news_title}")
+                return "\n".join(lines)
+            if c == C_FLOAT and r.float_estimated:
+                return "Float not reported; showing shares outstanding"
         return None
 
 
@@ -454,6 +476,8 @@ class ChartWidget(QWidget):
         self.title.setObjectName("chartTitle")
         self.title.setStyleSheet("font-size:15px; font-weight:800; padding:2px 4px 6px 4px;")
         self.title.setWordWrap(True)
+        self.title.setOpenExternalLinks(True)
+        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         lay.addWidget(self.title)
         self.glw = pg.GraphicsLayoutWidget()
         self.glw.setBackground(th.CARD)
@@ -583,7 +607,26 @@ class ChartWidget(QWidget):
             f" <span style='color:{chg_col}; font-size:16px'>&nbsp;{fmt_pct(res.day_chg)}</span>"
             f" &nbsp; <span style='color:{col}'>Score {res.score} {res.bias}</span>"
             f"<br><span style='color:{dim}'>Vol {fmt_volume(res.volume)} &nbsp;&#183;&nbsp; RVOL {rv}"
-            f" &nbsp;&#183;&nbsp; {ref:%a %b %d} &nbsp;&#183;&nbsp; {result_flags(res)}</span>")
+            f" &nbsp;&#183;&nbsp; {ref:%a %b %d} &nbsp;&#183;&nbsp; "
+            f"{', '.join(f for f in res.flags if not f.startswith(('NEWS', 'Float', 'Ultra-low float')))}</span>"
+            + self._pillar_line(res))
+
+    def _pillar_line(self, res):
+        if res.pillars is None:
+            return ""
+        col = th.MINT.name() if res.pillars == 5 else th.PINK.name()
+        line = (f"<br><span style='color:{col}'><b>{res.pillars}/5 pillars</b></span>"
+                f"<span style='color:{th.CREAM_DIM.name()}'> &nbsp;&#183;&nbsp; Float "
+                f"{eng.fmt_shares(res.float_shares)}{'*' if res.float_estimated else ''}</span>")
+        if res.news_title:
+            esc = res.news_title.replace("&", "&amp;").replace("<", "&lt;")
+            age = res.news_age_h or 0
+            when = f"{age * 60:.0f}m" if age < 1 else f"{age:.0f}h"
+            link = (f"<a style='color:{th.GOLD.name()}' href='{res.news_url}'>{esc}</a>" if res.news_url
+                    else esc)
+            line += (f"<span style='color:{th.CREAM_DIM.name()}'> &nbsp;&#183;&nbsp; {res.news_source} "
+                     f"{when} ago: </span>{link}")
+        return line
 
 
 # =============================================================================
@@ -622,6 +665,16 @@ SETTINGS_SPEC = {
         ("PUSH_PRE", "Push during pre-market", "bool"),
         ("PUSH_OPEN", "Push during market hours", "bool"),
         ("PUSH_AFTER", "Push during after-hours", "bool"),
+    ],
+    "5 Pillars": [
+        ("PILLAR_MIN_PRICE", "1. Min price ($)", "float", 0.1, 1000, 0.5, 2),
+        ("PILLAR_MAX_PRICE", "1. Max price ($)", "float", 0.5, 5000, 1, 2),
+        ("PILLAR_MIN_CHG_PCT", "2. Min % up on the day", "float", 1, 500, 1, 1),
+        ("PILLAR_MIN_RVOL", "3. Min relative volume (x)", "float", 1, 100, 0.5, 1),
+        ("PILLAR_NEWS_HOURS", "4. News counts if within (hours)", "int", 1, 168, 1),
+        ("PILLAR_MAX_FLOAT", "5. Max float (shares)", "int", 100_000, 2_000_000_000, 1_000_000),
+        ("PILLAR_IDEAL_FLOAT", "5. Ideal float (shares)", "int", 100_000, 2_000_000_000, 1_000_000),
+        ("PILLAR_ALERT_MIN", "Alert when pillars met reach", "int", 1, 5, 1),
     ],
     "Market scan": [
         ("MARKET_TOP_N", "Deep-analyze the top N market movers", "int", 10, 300, 10),
@@ -693,6 +746,16 @@ class SettingsDialog(QDialog):
                     "<b>Phone setup:</b> install the free <b>ntfy</b> app (iPhone or Android), tap "
                     "<b>+</b>, and subscribe to the topic above. Anyone who knows the topic name can "
                     "read it, so keep the random name.")
+                info.setWordWrap(True)
+                info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
+                form.addRow(info)
+            if tab_name == "5 Pillars":
+                info = QLabel(
+                    "Ross Cameron's 5 Pillars of stock selection: price $2-$20 (sweet spot $5-$10), up "
+                    "10%+, relative volume 5x+, a news catalyst today, and low float (under 20M, "
+                    "ideally under 10M). Float and news come from Yahoo; a * after a float means only "
+                    "shares outstanding was available. Switch strategies with the toggle on the main "
+                    "window.")
                 info.setWordWrap(True)
                 info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
                 form.addRow(info)
@@ -1047,7 +1110,9 @@ class MainWindow(QMainWindow):
             save_settings(self.settings)
             inner = eng.make_provider("yfinance")
         self.provider = CachingProvider(inner)
-        self.scanner = eng.Scanner(self.provider, list(self.settings["WATCHLIST"]))
+        if not hasattr(self, "fundamentals"):
+            self.fundamentals = eng.Fundamentals(str(DATA_DIR / "fundamentals_cache.json"))
+        self.scanner = eng.Scanner(self.provider, list(self.settings["WATCHLIST"]), self.fundamentals)
         self.worker.scanner = self.scanner
         self.sync_worker()
 
@@ -1073,6 +1138,10 @@ class MainWindow(QMainWindow):
                                             self.settings["UNIVERSE"])
         self.universe_toggle.changed.connect(self.on_universe_changed)
         row.addWidget(self.universe_toggle)
+        self.strategy_toggle = th.Segmented([("5 Pillars", "pillars"), ("Classic", "classic")],
+                                            self.settings["STRATEGY"])
+        self.strategy_toggle.changed.connect(self.on_strategy_changed)
+        row.addWidget(self.strategy_toggle)
         row.addSpacing(6)
         self.act_pause = th.pill_button("Pause")
         self.act_pause.clicked.connect(self.toggle_pause)
@@ -1108,7 +1177,8 @@ class MainWindow(QMainWindow):
         tl = QVBoxLayout(table_card)
         tl.setContentsMargins(20, 14, 20, 12)
         head = QHBoxLayout()
-        title = QLabel("Today's freshest setups")
+        title = QLabel()
+        self.card_title = title
         title.setObjectName("cardTitle")
         self.count_lbl = QLabel()
         self.count_lbl.setObjectName("cardBadge")
@@ -1149,6 +1219,8 @@ class MainWindow(QMainWindow):
         self.bias_delegate = th.BiasDelegate(self.table)
         self.table.setItemDelegate(th.GlazeDelegate(self.table))
         self.table.setItemDelegateForColumn(C_SCORE, self.score_delegate)
+        self.pillars_delegate = th.PillarsDelegate(self.table)
+        self.table.setItemDelegateForColumn(C_PILL, self.pillars_delegate)
         self.table.setItemDelegateForColumn(C_BIAS, self.bias_delegate)
         hh = self.table.horizontalHeader()
         hh.setHighlightSections(False)
@@ -1178,6 +1250,7 @@ class MainWindow(QMainWindow):
         self.setStatusBar(sb)
         self.status_lbl = QLabel("Starting...")
         sb.addWidget(self.status_lbl, 1)
+        self.apply_strategy_view()
         self.tick()
 
     def _build_tray(self):
@@ -1227,8 +1300,7 @@ class MainWindow(QMainWindow):
         with self.provider.lock:                 # free memory for tickers no longer scanned
             for t in [t for t in self.provider.cache if t not in keep]:
                 del self.provider.cache[t]
-        current = {(r.ticker, r.bias) for r in results
-                   if not r.error and r.passed and r.score >= eng.ALERT_SCORE}
+        current = {r.alert_key for r in results if not r.error and r.alert}
         self.new_alerts = current - self.prev_alerts
         self.prev_alerts = current
         if stats["rate_limited"] and stats["rate_limited"] >= max(3, stats["scanned"] // 4):
@@ -1258,16 +1330,21 @@ class MainWindow(QMainWindow):
 
     def handle_alerts(self, stats):
         session = stats["session"]
-        by_key = {(r.ticker, r.bias): r for r in self.results if not r.error}
+        by_key = {r.alert_key: r for r in self.results if not r.error}
         alerts = [by_key[k] for k in sorted(self.new_alerts) if k in by_key]
-        alerts.sort(key=lambda r: -r.score)
+        alerts.sort(key=lambda r: (-(r.pillars or 0), -r.score))
         if self.settings["SOUND"]:
             play_alert_sound()
         lines = []
         for r in alerts:
             rv = "n/a" if r.rvol is None else f"{r.rvol:.1f}x"
-            lines.append(f"{r.ticker} {r.bias} {r.score}/10  vol {fmt_volume(r.volume)}  ${r.price:,.2f} {fmt_pct(r.day_chg)}  "
-                         f"RVOL {rv}  {', '.join(r.flags[:3])}")
+            if r.pillars is not None:
+                news = f"  NEWS: {r.news_title[:80]}" if r.pillar_checks.get("news") else ""
+                lines.append(f"{r.ticker} {r.pillars}/5 pillars  ${r.price:,.2f} {fmt_pct(r.day_chg)}  "
+                             f"RVOL {rv}  float {eng.fmt_shares(r.float_shares)}  setup {r.score}/10{news}")
+            else:
+                lines.append(f"{r.ticker} {r.bias} {r.score}/10  vol {fmt_volume(r.volume)}  ${r.price:,.2f} "
+                             f"{fmt_pct(r.day_chg)}  RVOL {rv}  {', '.join(r.flags[:3])}")
         if self.settings["DESKTOP_POPUPS"] and self.tray.isVisible():
             self.tray.showMessage(f"{len(alerts)} new setup(s)", "\n".join(lines[:5]),
                                   QSystemTrayIcon.MessageIcon.Information, 8000)
@@ -1298,6 +1375,15 @@ class MainWindow(QMainWindow):
                   "\n".join(line for _, line in to_push), tags=tags)
 
     def log_history(self, alerts, stats):
+        if HISTORY_FILE.exists():                   # older layout -> keep it, start a new file
+            try:
+                with open(HISTORY_FILE, "r", encoding="utf-8", newline="") as fh:
+                    header = next(csv.reader(fh), [])
+                if header != HISTORY_FIELDS:
+                    os.replace(HISTORY_FILE, HISTORY_FILE.with_name(
+                        f"alert_history_before_{datetime.now():%Y%m%d_%H%M%S}.csv"))
+            except OSError:
+                pass
         new_file = not HISTORY_FILE.exists()
         try:
             with open(HISTORY_FILE, "a", encoding="utf-8", newline="") as fh:
@@ -1307,7 +1393,11 @@ class MainWindow(QMainWindow):
                 for r in alerts:
                     w.writerow({
                         "time_et": f"{stats['when']:%Y-%m-%d %H:%M:%S}", "session": stats["session"],
-                        "ticker": r.ticker, "bias": r.bias, "score": r.score,
+                        "strategy": "5 pillars" if r.pillars is not None else "classic",
+                        "ticker": r.ticker, "pillars": "" if r.pillars is None else r.pillars,
+                        "bias": r.bias, "score": r.score,
+                        "float": "" if r.float_shares is None else f"{r.float_shares:.0f}",
+                        "news": r.news_title if r.pillar_checks.get("news") else "",
                         "price": f"{r.price:.2f}",
                         "pct_chg": "" if r.day_chg is None else f"{r.day_chg:.2f}",
                         "gap_pct": "" if r.gap is None else f"{r.gap:.2f}",
@@ -1321,12 +1411,20 @@ class MainWindow(QMainWindow):
     # ---------- table / chart ----------
     def refresh_table(self):
         good = [r for r in self.results if not r.error]
-        passed = sorted([r for r in good if r.passed], key=lambda r: (-r.score, -(r.rvol or 0)))
+        pillars = self.settings["STRATEGY"] == "pillars"
+        key = ((lambda r: (-(r.pillars or 0), -(r.day_chg or 0), -r.score)) if pillars
+               else (lambda r: (-r.score, -(r.rvol or 0))))
+        passed = sorted([r for r in good if r.passed], key=key)
         rows = passed
         if self.show_failed.isChecked():
-            rows = rows + sorted([r for r in good if not r.passed], key=lambda r: -r.score)
+            rows = rows + sorted([r for r in good if not r.passed], key=key)
         self.model.set_rows(list(enumerate(rows, 1)), self.new_alerts, eng.ALERT_SCORE, self.names)
-        self.count_lbl.setText(f"{len(passed)} fresh" if passed else "nothing fresh yet")
+        self.apply_strategy_view()
+        if pillars:
+            full = sum(1 for r in passed if r.pillars == 5)
+            self.count_lbl.setText(f"{full} at 5/5  \u00b7  {len(passed)} movers" if passed else "no movers yet")
+        else:
+            self.count_lbl.setText(f"{len(passed)} fresh" if passed else "nothing fresh yet")
         if self.selected_ticker:
             for i, (_, r) in enumerate(self.model.rows):
                 if r.ticker == self.selected_ticker:
@@ -1397,6 +1495,23 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("   |   ".join(parts))
 
     # ---------- actions ----------
+    def apply_strategy_view(self):
+        pillars = self.settings["STRATEGY"] == "pillars"
+        self.card_title.setText("5 Pillars movers" if pillars else "Today's freshest setups")
+        self.table.setColumnHidden(C_PILL, not pillars)
+        self.table.setColumnHidden(C_FLOAT, not pillars)
+
+    def on_strategy_changed(self, value):
+        if value == self.settings["STRATEGY"]:
+            return
+        self.settings["STRATEGY"] = value
+        save_settings(self.settings)
+        apply_to_engine(self.settings)
+        self.prev_alerts = set()
+        self.results = []
+        self.refresh_table()
+        self.next_scan_at = time.monotonic()
+
     def on_universe_changed(self, value):
         if value == self.settings["UNIVERSE"]:
             return

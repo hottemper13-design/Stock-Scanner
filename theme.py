@@ -421,6 +421,52 @@ class ScoreDelegate(GlazeDelegate):
         return QSize(44, 34)
 
 
+class PillarsDelegate(GlazeDelegate):
+    """Five little donuts: frosted = pillar met, plain dough ring = missed."""
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        self.paint_base(painter, opt, index)
+        checks = index.data(Qt.ItemDataRole.UserRole + 1)
+        if not checks:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r, gap = 6.5, 4
+        total_w = 5 * 2 * r + 4 * gap
+        x = option.rect.center().x() - total_w / 2 + r - 14
+        y = option.rect.center().y()
+        met = sum(1 for v in checks if v)
+        for ok in checks:
+            ring = QPainterPath()
+            ring.addEllipse(QPointF(x, y), r, r)
+            hole = QPainterPath()
+            hole.addEllipse(QPointF(x, y), r * 0.38, r * 0.38)
+            ring = ring.subtracted(hole)
+            painter.setPen(Qt.PenStyle.NoPen)
+            if ok:
+                painter.setBrush(DOUGH)
+                painter.drawPath(ring)
+                frost = QPainterPath()
+                frost.addEllipse(QPointF(x, y), r * 0.82, r * 0.82)
+                frost = frost.subtracted(hole)
+                painter.setBrush(MINT if met == 5 else PINK)
+                painter.drawPath(frost)
+            else:
+                painter.setBrush(QColor(DOUGH_DARK.red(), DOUGH_DARK.green(), DOUGH_DARK.blue(), 90))
+                painter.drawPath(ring)
+            x += 2 * r + gap
+        painter.setPen(MINT if met == 5 else CREAM if met >= 3 else CREAM_DIM)
+        painter.setFont(font(9.5, QFont.Weight.Bold, display=True))
+        painter.drawText(QRectF(x - r, option.rect.top(), 30, option.rect.height()),
+                         int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), f"{met}/5")
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(122, 36)
+
+
 class BiasDelegate(GlazeDelegate):
     """LONG / SHORT as frosted pills."""
 

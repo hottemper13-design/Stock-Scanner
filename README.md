@@ -47,6 +47,21 @@ PHONE ALERTS (ntfy, free, no account)
   plugged in), and turn on "Keep running in the system tray when closed"
   under Settings > Data & App.
 
+5 PILLARS STRATEGY (default)
+  The "5 Pillars | Classic" switch picks how stocks are chosen.
+  5 Pillars follows Ross Cameron's stock selection for momentum day trades:
+    1. Price $2-$20 (sweet spot $5-$10)
+    2. Up 10%+ on the day
+    3. Relative volume 5x+
+    4. News catalyst today (headline from Yahoo, within 24 hours)
+    5. Low float: under 20M shares, ideally under 10M
+  Market mode searches US small-cap gainers ($1.50-$25, up 5%+) and grades
+  each one; the Pillars column shows five donuts (frosted = met). Stocks at
+  5/5 trigger the alert, sound, pop-up and phone push with the headline.
+  The setup score still shows entry timing (VWAP, EMAs, RSI, opening range).
+  Tune every threshold in Settings > 5 Pillars. A * after a float means Yahoo
+  only had shares outstanding. Classic mode is the original scanner.
+
 SCANNING THE ENTIRE MARKET
   The "Scan:" box on the toolbar switches between:
     Entire market (default) - every Nasdaq, NYSE and NYSE American stock.
