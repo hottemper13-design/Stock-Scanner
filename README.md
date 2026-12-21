@@ -59,6 +59,9 @@ PHONE ALERTS (ntfy, free, no account)
   each one; the Pillars column shows five donuts (frosted = met). Stocks at
   5/5 trigger the alert, sound, pop-up and phone push with the headline.
   The setup score still shows entry timing (VWAP, EMAs, RSI, opening range).
+  ATR % = average daily range over 14 days as % of price (volatility).
+  It's highlighted at 8%+, and ranking boosts naturally volatile stocks:
+  pillars met first, then today's move x (ATR % / 5%), capped at 2x.
   Tune every threshold in Settings > 5 Pillars. A * after a float means Yahoo
   only had shares outstanding. Classic mode is the original scanner.
 
@@ -69,8 +72,11 @@ SCANNING THE ENTIRE MARKET
         moving on volume (using your Filters: price, % move, avg volume),
         ranks them by move x volume, and the top 80 get the full 5-minute
         analysis (RVOL, VWAP, EMAs, RSI, opening range, score).
-        Before the open it checks the 1,000 most liquid stocks for
-        pre-market gaps instead (Yahoo can't search on pre-market moves).
+        Before the open it pulls EVERY stock matching the filters (about
+        2,000+ small caps in 5 Pillars mode) and ranks them by pre-market gap,
+        because Yahoo can't search on pre-market moves directly. The full list
+        is re-pulled every 2 minutes; the movers it finds are re-analyzed every
+        scan. The status bar shows the coverage, e.g. "checked 2,300 of 2,300".
     My watchlist - only your own tickers.
   Tune it in Settings > Market scan. 50-120 movers is the sweet spot;
   much higher gets slow and can hit Yahoo's rate limits. ETFs and OTC

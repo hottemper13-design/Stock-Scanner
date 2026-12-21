@@ -95,7 +95,7 @@ import theme as th                                             # noqa: E402
 import updater as upd                                          # noqa: E402
 
 APP_NAME = "Stock Scanner"
-APP_VERSION = "1.4.0"                    # stamped from the git tag by the release build
+APP_VERSION = "1.5.0"                    # stamped from the git tag by the release build
 UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
 UPDATE_CHECK_HOURS = 6
 STATE_FILE = DATA_DIR / "state.json"
@@ -121,13 +121,14 @@ DEFAULTS = {
     "PUSH_COOLDOWN_MIN": 30, "PUSH_PRE": True, "PUSH_OPEN": True, "PUSH_AFTER": False,
     "MINIMIZE_TO_TRAY": False, "SHOW_FAILED": False,
     "UNIVERSE": "market", "MARKET_TOP_N": 80, "MARKET_MIN_DAY_VOLUME": 500_000,
-    "MARKET_PREMARKET_UNIVERSE": 1000, "MARKET_INCLUDE_WATCHLIST": False,
+    "MARKET_PREMARKET_UNIVERSE": 4000, "MARKET_INCLUDE_WATCHLIST": False,
     "WATCHLIST": list(eng.DEFAULT_WATCHLIST),
     "CHECK_UPDATES": True, "AUTO_INSTALL_UPDATES": True, "UPDATE_REPO": "",
     "BANNER_TITLE": "Stock Scanner", "SKIPPED_UPDATE": "",
     "STRATEGY": "pillars", "PILLAR_MIN_PRICE": 2.0, "PILLAR_MAX_PRICE": 20.0, "PILLAR_MIN_CHG_PCT": 10.0,
     "PILLAR_MIN_RVOL": 5.0, "PILLAR_NEWS_HOURS": 24, "PILLAR_MAX_FLOAT": 20_000_000,
     "PILLAR_IDEAL_FLOAT": 10_000_000, "PILLAR_ALERT_MIN": 5,
+    "SETTINGS_VERSION": 2,
 }
 ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADAY_CHG_PCT",
                "MIN_AVG_DAILY_VOLUME", "REQUIRE_RVOL_IN_PREMARKET", "EMA_FAST", "EMA_SLOW",
@@ -140,6 +141,7 @@ ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADA
 
 def load_settings() -> dict:
     s = json.loads(json.dumps(DEFAULTS))
+    saved = {}
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
             saved = json.load(fh)
@@ -148,6 +150,11 @@ def load_settings() -> dict:
                 s[k] = v
     except (OSError, ValueError):
         pass
+    if int(saved.get("SETTINGS_VERSION") or 1) < 2:
+        # v1.5: pre-market now checks every small cap; lift the old 1,000 default
+        if s["MARKET_PREMARKET_UNIVERSE"] == 1000:
+            s["MARKET_PREMARKET_UNIVERSE"] = 4000
+        s["SETTINGS_VERSION"] = 2
     if not s["NTFY_TOPIC"]:
         s["NTFY_TOPIC"] = "scanner-" + secrets.token_hex(5)   # private-ish random topic
     if not s["WATCHLIST"]:
@@ -224,7 +231,8 @@ class ScanWorker(QObject):
             tickers += self.watchlist
         self.scanner.tickers = list(dict.fromkeys(tickers))
         names = {c.ticker: c.name for c in cands}
-        return names, (f"Entire market: {info['found']} movers found via {info['source']} - "
+        cov = f" ({info['coverage']})" if info.get("coverage") else ""
+        return names, (f"Entire market: {info['found']} movers found via {info['source']}{cov} - "
                        f"top {len(cands)} analyzed")
 
     @Slot()
@@ -294,11 +302,18 @@ def make_icon(size: int = 64) -> QIcon:
 # =============================================================================
 #  RESULTS TABLE MODEL
 # =============================================================================
-COLS = ["Rank", "Ticker", "Pillars", "Price", "% Chg", "Gap %", "Volume", "RVOL", "Float", "VWAP Diff",
-        "RSI", "Setup / Catalyst Flag", "Score", "Bias"]
-(C_RANK, C_TICK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_FLOAT, C_VWAP, C_RSI, C_FLAG,
- C_SCORE, C_BIAS) = range(14)
-NUMERIC_COLS = {C_RANK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_FLOAT, C_VWAP, C_RSI, C_SCORE}
+COLS = ["Rank", "Ticker", "Pillars", "Price", "% Chg", "Gap %", "Volume", "RVOL", "ATR %", "Float",
+        "VWAP Diff", "RSI", "Setup / Catalyst Flag", "Score", "Bias"]
+(C_RANK, C_TICK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_ATR, C_FLOAT, C_VWAP, C_RSI, C_FLAG,
+ C_SCORE, C_BIAS) = range(15)
+NUMERIC_COLS = {C_RANK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_ATR, C_FLOAT, C_VWAP, C_RSI, C_SCORE}
+HIGH_ATR_PCT = 8.0                       # highlight stocks that move this much on an average day
+
+
+def heat(r) -> float:
+    """Today's move, boosted for naturally volatile stocks (ATR % vs a 5% baseline)."""
+    boost = min(max((r.atr_pct or 5.0) / 5.0, 0.6), 2.0)
+    return abs(r.day_chg or 0.0) * boost
 PILLAR_NAMES = [("price", "Price $2-$20"), ("change", "Up 10%+ today"), ("rvol", "Relative volume 5x+"),
                 ("news", "News catalyst"), ("float", "Low float")]
 
@@ -338,8 +353,8 @@ class ResultsModel(QAbstractTableModel):
         return None
 
     def _raw(self, rank, r, c):
-        pill = None if r.pillars is None else r.pillars + min(max(r.day_chg or 0, -999), 999) / 1000
-        return [rank, r.ticker, pill, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.float_shares,
+        pill = None if r.pillars is None else r.pillars + min(heat(r), 999) / 1000
+        return [rank, r.ticker, pill, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.atr_pct, r.float_shares,
                 r.vwap_diff, r.rsi, result_flags(r), r.score, r.bias][c]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -369,6 +384,8 @@ class ResultsModel(QAbstractTableModel):
                 return fmt_volume(v)
             if c == C_RVOL:
                 return f"{v:.2f}x"
+            if c == C_ATR:
+                return f"{v:.1f}%"
             if c == C_RSI:
                 return f"{v:.0f}"
             return str(v)
@@ -393,6 +410,8 @@ class ResultsModel(QAbstractTableModel):
                 return QBrush(GREEN if v > 0 else RED if v < 0 else TEXT)
             if c == C_RVOL and v is not None and v >= 2.5:
                 return QBrush(YELLOW)
+            if c == C_ATR and v is not None and v >= HIGH_ATR_PCT:
+                return QBrush(YELLOW)
             if c == C_RSI and v is not None:
                 return QBrush(RED if v > eng.RSI_OVERBOUGHT else GREEN if v < eng.RSI_OVERSOLD else TEXT)
             if c == C_SCORE:
@@ -415,6 +434,8 @@ class ResultsModel(QAbstractTableModel):
                 if r.news_title:
                     lines.append(f"\nLatest news ({r.news_source}, {r.news_age_h:.0f}h ago):\n{r.news_title}")
                 return "\n".join(lines)
+            if c == C_ATR:
+                return f"Average daily range over the last {eng.ATR_DAYS} days, as % of price"
             if c == C_FLOAT and r.float_estimated:
                 return "Float not reported; showing shares outstanding"
         return None
@@ -679,7 +700,7 @@ SETTINGS_SPEC = {
     "Market scan": [
         ("MARKET_TOP_N", "Deep-analyze the top N market movers", "int", 10, 300, 10),
         ("MARKET_MIN_DAY_VOLUME", "Min shares traded today", "int", 0, 2_000_000_000, 100_000),
-        ("MARKET_PREMARKET_UNIVERSE", "Pre-market: check the N most liquid stocks", "int", 250, 2000, 250),
+        ("MARKET_PREMARKET_UNIVERSE", "Pre-market: max stocks to check for gaps", "int", 250, 8000, 250),
         ("MARKET_INCLUDE_WATCHLIST", "Always include my watchlist too", "bool"),
     ],
     "Data && App": [
@@ -1341,7 +1362,8 @@ class MainWindow(QMainWindow):
             if r.pillars is not None:
                 news = f"  NEWS: {r.news_title[:80]}" if r.pillar_checks.get("news") else ""
                 lines.append(f"{r.ticker} {r.pillars}/5 pillars  ${r.price:,.2f} {fmt_pct(r.day_chg)}  "
-                             f"RVOL {rv}  float {eng.fmt_shares(r.float_shares)}  setup {r.score}/10{news}")
+                             f"RVOL {rv}  ATR {r.atr_pct or 0:.0f}%  float {eng.fmt_shares(r.float_shares)}  "
+                             f"setup {r.score}/10{news}")
             else:
                 lines.append(f"{r.ticker} {r.bias} {r.score}/10  vol {fmt_volume(r.volume)}  ${r.price:,.2f} "
                              f"{fmt_pct(r.day_chg)}  RVOL {rv}  {', '.join(r.flags[:3])}")
@@ -1412,8 +1434,8 @@ class MainWindow(QMainWindow):
     def refresh_table(self):
         good = [r for r in self.results if not r.error]
         pillars = self.settings["STRATEGY"] == "pillars"
-        key = ((lambda r: (-(r.pillars or 0), -(r.day_chg or 0), -r.score)) if pillars
-               else (lambda r: (-r.score, -(r.rvol or 0))))
+        key = ((lambda r: (-(r.pillars or 0), -heat(r), -r.score)) if pillars
+               else (lambda r: (-r.score, -heat(r), -(r.rvol or 0))))
         passed = sorted([r for r in good if r.passed], key=key)
         rows = passed
         if self.show_failed.isChecked():

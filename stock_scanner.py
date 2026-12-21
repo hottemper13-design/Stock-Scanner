@@ -94,7 +94,10 @@ LOG_FILE = "scanner_errors.log"
 # Stage 2: the top MARKET_TOP_N get the full 5-minute analysis above.
 MARKET_TOP_N = 80                     # how many market movers get the deep analysis
 MARKET_MIN_DAY_VOLUME = 500_000       # shares traded today (regular session)
-MARKET_PREMARKET_UNIVERSE = 1000      # most-liquid stocks checked for pre-market gaps
+MARKET_PREMARKET_UNIVERSE = 4000      # pre-market: max stocks checked for gaps (all small caps fit)
+PREMARKET_LIST_REFRESH_SECONDS = 120  # pre-market: re-pull the full list this often; the movers it
+                                      # finds are still re-analyzed on every scan
+ATR_DAYS = 14                         # volatility: average true range over N days, as % of price
 MARKET_EXCHANGES = ["NMS", "NGM", "NCM", "NYQ", "ASE"]   # Nasdaq, NYSE, NYSE American (no OTC)
 
 # --- Strategy ---
@@ -448,6 +451,7 @@ class Baseline:
     avg_daily_volume: float
     reg_profile: pd.Series
     pre_profile: pd.Series
+    atr_pct: float = None                 # average daily range as % of price (volatility)
 
 
 def build_profile(df, ref_date, start_min, end_min) -> pd.Series:
@@ -466,6 +470,21 @@ def build_profile(df, ref_date, start_min, end_min) -> pd.Series:
     return piv.mean(axis=1)
 
 
+def atr_percent(daily: pd.DataFrame, days: int = None):
+    """Average true range over the last N complete days, as % of the last close."""
+    days = days or ATR_DAYS
+    d = daily.dropna(subset=["High", "Low", "Close"])
+    if len(d) < 3:
+        return None
+    prev = d["Close"].shift(1)
+    tr = pd.concat([d["High"] - d["Low"], (d["High"] - prev).abs(), (d["Low"] - prev).abs()],
+                   axis=1).max(axis=1).iloc[1:].tail(days)
+    last = float(d["Close"].iloc[-1])
+    if tr.empty or not last > 0:
+        return None
+    return float(tr.mean() / last * 100)
+
+
 def build_baseline(intra: pd.DataFrame, daily: pd.DataFrame) -> Baseline:
     ref = intra.index[-1].date()
     prior = daily[np.array(daily.index.date) < ref]
@@ -477,9 +496,16 @@ def build_baseline(intra: pd.DataFrame, daily: pd.DataFrame) -> Baseline:
         old = intra[(dates < ref) & (mins >= REG_OPEN) & (mins < REG_CLOSE)]
         prev_close = float(old["Close"].iloc[-1]) if not old.empty else float("nan")
         avg_vol = float(old.groupby(old.index.date)["Volume"].sum().mean()) if not old.empty else 0.0
+    mins_all, dates_all = minutes_of(intra.index), np.array(intra.index.date)
+    if len(prior) >= 3 and {"High", "Low"} <= set(prior.columns):
+        atr = atr_percent(prior)
+    else:                                   # build daily bars from the intraday history
+        reg = intra[(dates_all < ref) & (mins_all >= REG_OPEN) & (mins_all < REG_CLOSE)]
+        agg = reg.groupby(reg.index.date).agg(High=("High", "max"), Low=("Low", "min"), Close=("Close", "last"))
+        atr = atr_percent(agg)
     return Baseline(ref, prev_close, avg_vol,
                     build_profile(intra, ref, REG_OPEN, REG_CLOSE),
-                    build_profile(intra, ref, PRE_OPEN, REG_OPEN))
+                    build_profile(intra, ref, PRE_OPEN, REG_OPEN), atr)
 
 
 def compute_rvol(profile: pd.Series, bars: pd.DataFrame, start_min: int, length: int,
@@ -532,6 +558,7 @@ class ScanResult:
     pillar_checks: dict = field(default_factory=dict)
     alert: bool = False                   # this result should trigger an alert
     alert_key: tuple = ()
+    atr_pct: float = None                 # volatility: average daily range as % of price
 
 
 def score_side(side, m):
@@ -683,6 +710,7 @@ def analyze(ticker: str, df: pd.DataFrame, bl: Baseline, now_et: datetime,
     res.volume = float(vbars["Volume"].sum()) if not vbars.empty else 0.0
     res.vwap_diff, res.rsi, res.flags = vwap_diff, r_val, flags
     res.score, res.bias = max(long_s, short_s), bias
+    res.atr_pct = bl.atr_pct
     res.passed, res.fail_reasons = not reasons, reasons
     res.alert = res.passed and res.score >= ALERT_SCORE
     res.alert_key = (ticker, bias)
@@ -873,13 +901,17 @@ def _num(q, key):
         return None
 
 
-def _screen_pages(query, sort_field, max_rows, sort_asc=False):
+def _screen_pages(query, sort_field, max_rows, sort_asc=False, partial_ok=False):
+    """Page through screener results. partial_ok: if a later page fails, keep what we have."""
     quotes, total = [], 0
     for offset in range(0, max(max_rows, 1), 250):
         try:
             res = yf.screen(query, offset=offset, size=min(250, max_rows - offset),
                             sortField=sort_field, sortAsc=sort_asc)
         except Exception as exc:  # noqa: BLE001
+            if partial_ok and quotes:
+                log.warning("screener page at offset %d failed (%s); using %d rows", offset, exc, len(quotes))
+                break
             if _is_rate_limit(exc):
                 raise RateLimitError(str(exc)) from exc
             raise
@@ -932,6 +964,33 @@ def _to_candidate(q, chg_key="regularMarketChangePercent"):
                            _num(q, "averageDailyVolume3Month") or 0.0, 0.0)
 
 
+_PREMARKET_CACHE = {"key": None, "time": 0.0, "quotes": [], "total": 0}
+
+
+def _premarket_universe(base, sort_field):
+    """Every stock matching the base filters (up to MARKET_PREMARKET_UNIVERSE), re-pulled at
+    most every PREMARKET_LIST_REFRESH_SECONDS. Each pull returns fresh pre-market quotes."""
+    key = (STRATEGY, sort_field, json_key(base), MARKET_PREMARKET_UNIVERSE)
+    c = _PREMARKET_CACHE
+    if c["key"] == key and time.monotonic() - c["time"] < PREMARKET_LIST_REFRESH_SECONDS:
+        return c["quotes"], c["total"]
+    try:
+        quotes, total = _screen_pages(yf.EquityQuery("and", base), sort_field,
+                                      MARKET_PREMARKET_UNIVERSE, partial_ok=True)
+    except RateLimitError:
+        if c["key"] == key and c["quotes"]:
+            log.warning("rate limited; reusing pre-market list from %.0fs ago", time.monotonic() - c["time"])
+            return c["quotes"], c["total"]
+        raise
+    c.update(key=key, time=time.monotonic(), quotes=quotes, total=total)
+    return quotes, total
+
+
+def json_key(queries):
+    import json
+    return json.dumps([q.to_dict() for q in queries], sort_keys=True, default=str)
+
+
 def discover_market(session: str, top_n: int = None):
     """Return (candidates, info) for the whole US market, best movers first."""
     top_n = top_n or MARKET_TOP_N
@@ -947,9 +1006,7 @@ def discover_market(session: str, top_n: int = None):
     if session == "PRE-MARKET":
         # Yahoo can't filter on pre-market change, so pull the most liquid stocks and
         # rank them by their pre-market move from the returned quotes.
-        quotes, total = _screen_pages(yf.EquityQuery("and", base),
-                                      "dayvolume" if pillars else "avgdailyvol3m",
-                                      MARKET_PREMARKET_UNIVERSE)
+        quotes, total = _premarket_universe(base, "dayvolume" if pillars else "avgdailyvol3m")
         cands = []
         for q in quotes:
             c = _to_candidate(q)
@@ -969,10 +1026,16 @@ def discover_market(session: str, top_n: int = None):
                 c.activity = abs(c.chg) * np.log10(max(c.avg_volume * c.price, 10.0))
             ranked = sorted(movers, key=lambda c: -c.activity)[:top_n]
             return ranked, {"source": "Yahoo screener (pre-market)", "checked": len(quotes),
-                            "found": len(movers), "total": total}
+                            "found": len(movers), "total": total,
+                            "coverage": f"checked {len(quotes):,} of {total:,} stocks"}
+        coverage = f"checked {len(quotes):,} of {total:,} stocks"
+        if cands:                                   # quotes are there, nothing is gapping yet
+            return [], {"source": "Yahoo screener (pre-market)", "checked": len(quotes), "found": 0,
+                        "total": total, "coverage": coverage}
         liquid = [c for c in (_to_candidate(q) for q in quotes) if c][:top_n]
         return liquid, {"source": "Yahoo screener (most liquid; no pre-market quotes yet)",
-                        "checked": len(quotes), "found": len(liquid), "total": total}
+                        "checked": len(quotes), "found": len(liquid), "total": total,
+                        "coverage": coverage}
 
     try:
         if pillars:
