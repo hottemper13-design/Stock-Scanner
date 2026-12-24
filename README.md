@@ -65,6 +65,20 @@ PHONE ALERTS (ntfy, free, no account)
   Tune every threshold in Settings > 5 Pillars. A * after a float means Yahoo
   only had shares outstanding. Classic mode is the original scanner.
 
+FUTURES TAB
+  "Stocks | Futures" at the top left switches tabs. Futures are scanned every
+  refresh in the background, so futures alerts arrive whichever tab is open.
+  5 Pillars adapted for futures (they have no float or $2-$20 price band):
+    1. Liquid           20K+ contracts a day on average
+    2. Big move         today's move is 1+ ATR (average daily range), up or down
+    3. Relative volume  2x+ for this time of the Globex session (6 PM-5 PM ET)
+    4. News catalyst    a headline on the contract within 12 hours
+    5. Vol expanding    5-day range 1.2x+ the 20-day range
+  ~39 contracts: index, energy, metals, grains, softs, livestock, rates, FX,
+  crypto (Yahoo continuous front-month, e.g. CL=F). Edit the list and every
+  threshold in Settings > Futures. Futures alerts only fire on live data while
+  Globex is open (holiday schedules aren't modelled).
+
 SCANNING THE ENTIRE MARKET
   The "Scan:" box on the toolbar switches between:
     Entire market (default) - every Nasdaq, NYSE and NYSE American stock.

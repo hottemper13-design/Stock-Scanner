@@ -559,6 +559,9 @@ class ScanResult:
     alert: bool = False                   # this result should trigger an alert
     alert_key: tuple = ()
     atr_pct: float = None                 # volatility: average daily range as % of price
+    asset: str = "stock"                  # "stock" or "future"
+    move_atr: float = None                # futures: today's move in ATRs (signed)
+    vol_expansion: float = None           # futures: 5-day ATR / 20-day ATR
 
 
 def score_side(side, m):

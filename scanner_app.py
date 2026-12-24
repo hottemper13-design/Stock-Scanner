@@ -48,7 +48,7 @@ def _self_test():
         from zoneinfo import ZoneInfo
         for mod in ("numpy", "pandas", "pandas.testing", "pandas._libs.testing", "pyqtgraph",
                     "requests", "yfinance", "curl_cffi", "PySide6.QtCore", "PySide6.QtGui",
-                    "PySide6.QtWidgets", "stock_scanner", "theme", "updater"):
+                    "PySide6.QtWidgets", "stock_scanner", "theme", "updater", "futures"):
             importlib.import_module(mod)
         ZoneInfo("America/New_York")
         if not os.path.isdir(sys.modules["theme"].asset_path("")):
@@ -91,11 +91,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # no
                                QWidget)
 
 import stock_scanner as eng                                    # noqa: E402
+import futures as fut                                          # noqa: E402
 import theme as th                                             # noqa: E402
 import updater as upd                                          # noqa: E402
 
 APP_NAME = "Stock Scanner"
-APP_VERSION = "1.5.0"                    # stamped from the git tag by the release build
+APP_VERSION = "1.6.0"                    # stamped from the git tag by the release build
 UPDATE_REPO_DEFAULT = "hottemper13-design/Stock-Scanner"                 # GitHub "owner/repo" that publishes releases
 UPDATE_CHECK_HOURS = 6
 STATE_FILE = DATA_DIR / "state.json"
@@ -128,7 +129,10 @@ DEFAULTS = {
     "STRATEGY": "pillars", "PILLAR_MIN_PRICE": 2.0, "PILLAR_MAX_PRICE": 20.0, "PILLAR_MIN_CHG_PCT": 10.0,
     "PILLAR_MIN_RVOL": 5.0, "PILLAR_NEWS_HOURS": 24, "PILLAR_MAX_FLOAT": 20_000_000,
     "PILLAR_IDEAL_FLOAT": 10_000_000, "PILLAR_ALERT_MIN": 5,
-    "SETTINGS_VERSION": 2,
+    "SETTINGS_VERSION": 2, "ASSET": "stocks",
+    "FUTURES_ENABLED": True, "PUSH_FUTURES": True, "FUT_MIN_AVG_VOLUME": 20_000, "FUT_MIN_MOVE_ATR": 1.0,
+    "FUT_MIN_RVOL": 2.0, "FUT_NEWS_HOURS": 12, "FUT_EXPANSION": 1.2, "FUT_ALERT_MIN": 5,
+    "FUT_SYMBOLS": ", ".join(fut.FUT_SYMBOLS),
 }
 ENGINE_KEYS = ["MIN_PRICE", "MAX_PRICE", "MIN_RVOL", "MIN_GAP_PCT", "MIN_INTRADAY_CHG_PCT",
                "MIN_AVG_DAILY_VOLUME", "REQUIRE_RVOL_IN_PREMARKET", "EMA_FAST", "EMA_SLOW",
@@ -173,6 +177,11 @@ def save_settings(s: dict):
 def apply_to_engine(s: dict):
     for k in ENGINE_KEYS:
         setattr(eng, k, s[k])
+    for k in ("FUT_MIN_AVG_VOLUME", "FUT_MIN_MOVE_ATR", "FUT_MIN_RVOL", "FUT_NEWS_HOURS", "FUT_EXPANSION",
+              "FUT_ALERT_MIN"):
+        setattr(fut, k, s[k])
+    syms = [t.strip().upper() for t in re.split(r"[\s,;]+", s.get("FUT_SYMBOLS") or "") if t.strip()]
+    fut.FUT_SYMBOLS = syms or [x for x, _, _ in fut.FUTURES]
     eng.RSI_LONG_SWEET = (s["RSI_LONG_LO"], s["RSI_LONG_HI"])
     eng.RSI_SHORT_SWEET = (s["RSI_SHORT_LO"], s["RSI_SHORT_HI"])
 
@@ -206,6 +215,7 @@ class CachingProvider(eng.DataProvider):
 
 class ScanWorker(QObject):
     finished = Signal(list, dict)
+    futures_done = Signal(list, dict)
     failed = Signal(str)
 
     def __init__(self):
@@ -214,6 +224,7 @@ class ScanWorker(QObject):
         self.universe = "market"
         self.watchlist = []
         self.include_watchlist = False
+        self.futures = None                       # FuturesScanner when enabled
 
     def _discover(self):
         """Pick this scan's tickers. Returns (names, note)."""
@@ -241,10 +252,17 @@ class ScanWorker(QObject):
             names, note = self._discover()
             results, stats = self.scanner.scan()
             stats["names"], stats["universe_note"] = names, note
-            self.finished.emit(results, stats)
+            self.finished.emit(results, stats)              # stocks show up right away
         except Exception as exc:  # noqa: BLE001
             eng.log.exception("scan failed: %s", exc)
             self.failed.emit(f"{type(exc).__name__}: {exc}")
+        if self.futures is not None:                         # then futures
+            try:
+                fres, fstats = self.futures.scan()
+                self.futures_done.emit(fres, fstats)
+            except Exception as exc:  # noqa: BLE001
+                eng.log.exception("futures scan failed: %s", exc)
+                self.futures_done.emit([], {"error": f"{type(exc).__name__}: {exc}"})
 
 
 def send_push(server: str, topic: str, title: str, body: str, tags: str = "chart_with_upwards_trend",
@@ -275,6 +293,15 @@ def play_alert_sound():
         QApplication.beep()
 
 
+def fmt_price_for(r, p=None):
+    p = r.price if p is None else p
+    if getattr(r, "asset", "stock") == "future":
+        return fut.fmt_price(p)
+    if p is None or not np.isfinite(p):
+        return "n/a"
+    return f"{p:,.2f}" if abs(p) >= 1 else f"{p:,.4f}"
+
+
 def fmt_pct(v):
     return "n/a" if v is None else f"{v:+.2f}%"
 
@@ -302,11 +329,12 @@ def make_icon(size: int = 64) -> QIcon:
 # =============================================================================
 #  RESULTS TABLE MODEL
 # =============================================================================
-COLS = ["Rank", "Ticker", "Pillars", "Price", "% Chg", "Gap %", "Volume", "RVOL", "ATR %", "Float",
+COLS = ["Rank", "Ticker", "Pillars", "Price", "% Chg", "Gap %", "Volume", "RVOL", "Move", "ATR %", "Float",
         "VWAP Diff", "RSI", "Setup / Catalyst Flag", "Score", "Bias"]
-(C_RANK, C_TICK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_ATR, C_FLOAT, C_VWAP, C_RSI, C_FLAG,
- C_SCORE, C_BIAS) = range(15)
-NUMERIC_COLS = {C_RANK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_ATR, C_FLOAT, C_VWAP, C_RSI, C_SCORE}
+(C_RANK, C_TICK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_MOVE, C_ATR, C_FLOAT, C_VWAP, C_RSI, C_FLAG,
+ C_SCORE, C_BIAS) = range(16)
+NUMERIC_COLS = {C_RANK, C_PILL, C_PRICE, C_CHG, C_GAP, C_VOL, C_RVOL, C_MOVE, C_ATR, C_FLOAT, C_VWAP, C_RSI,
+                C_SCORE}
 HIGH_ATR_PCT = 8.0                       # highlight stocks that move this much on an average day
 
 
@@ -354,8 +382,8 @@ class ResultsModel(QAbstractTableModel):
 
     def _raw(self, rank, r, c):
         pill = None if r.pillars is None else r.pillars + min(heat(r), 999) / 1000
-        return [rank, r.ticker, pill, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.atr_pct, r.float_shares,
-                r.vwap_diff, r.rsi, result_flags(r), r.score, r.bias][c]
+        return [rank, r.ticker, pill, r.price, r.day_chg, r.gap, r.volume, r.rvol, r.move_atr, r.atr_pct,
+                r.float_shares, r.vwap_diff, r.rsi, result_flags(r), r.score, r.bias][c]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
@@ -364,7 +392,8 @@ class ResultsModel(QAbstractTableModel):
         c = index.column()
         is_new = r.alert_key in self.new_alerts
         if role == Qt.ItemDataRole.UserRole + 1 and c == C_PILL:
-            return [r.pillar_checks.get(k, False) for k, _ in PILLAR_NAMES] if r.pillar_checks else None
+            names = fut.PILLAR_NAMES if r.asset == "future" else PILLAR_NAMES
+            return [r.pillar_checks.get(k, False) for k, _ in names] if r.pillar_checks else None
         v = self._raw(rank, r, c)
 
         if role == Qt.ItemDataRole.DisplayRole:
@@ -377,7 +406,7 @@ class ResultsModel(QAbstractTableModel):
             if v is None:
                 return "n/a"
             if c == C_PRICE:
-                return f"{v:,.2f}"
+                return fmt_price_for(r)
             if c in (C_CHG, C_GAP, C_VWAP):
                 return fmt_pct(v)
             if c == C_VOL:
@@ -386,6 +415,8 @@ class ResultsModel(QAbstractTableModel):
                 return f"{v:.2f}x"
             if c == C_ATR:
                 return f"{v:.1f}%"
+            if c == C_MOVE:
+                return f"{v:+.1f} ATR"
             if c == C_RSI:
                 return f"{v:.0f}"
             return str(v)
@@ -406,7 +437,7 @@ class ResultsModel(QAbstractTableModel):
                 return QBrush(QColor("white"))
             if not r.passed:
                 return QBrush(DIM)
-            if c in (C_CHG, C_GAP, C_VWAP) and v is not None:
+            if c in (C_CHG, C_GAP, C_VWAP, C_MOVE) and v is not None:
                 return QBrush(GREEN if v > 0 else RED if v < 0 else TEXT)
             if c == C_RVOL and v is not None and v >= 2.5:
                 return QBrush(YELLOW)
@@ -430,12 +461,15 @@ class ResultsModel(QAbstractTableModel):
             if c == C_TICK:
                 return self.names.get(r.ticker, r.ticker)
             if c == C_PILL and r.pillar_checks:
-                lines = [("\u2714 " if r.pillar_checks.get(k) else "\u2718 ") + label for k, label in PILLAR_NAMES]
+                names = fut.pillar_names() if r.asset == "future" else PILLAR_NAMES
+                lines = [("\u2714 " if r.pillar_checks.get(k) else "\u2718 ") + label for k, label in names]
                 if r.news_title:
                     lines.append(f"\nLatest news ({r.news_source}, {r.news_age_h:.0f}h ago):\n{r.news_title}")
                 return "\n".join(lines)
             if c == C_ATR:
                 return f"Average daily range over the last {eng.ATR_DAYS} days, as % of price"
+            if c == C_MOVE:
+                return "Move since the previous session's close, in average daily ranges (ATR)"
             if c == C_FLOAT and r.float_estimated:
                 return "Float not reported; showing shares outstanding"
         return None
@@ -533,27 +567,48 @@ class ChartWidget(QWidget):
         self.title.setText(msg)
 
     def show_ticker(self, res, df, bl, name=""):
-        self.price.clear()
-        self.vol.clear()
+        """Stock chart: today's pre-market, regular session and after-hours."""
         if df is None or bl is None:
-            self.title.setText(f"{res.ticker}: no chart data yet")
+            self.clear(f"{res.ticker}: no chart data yet")
             return
         dates = np.array(df.index.date)
         mins = eng.minutes_of(df.index)
         ref = bl.ref_date
         day = df[(dates == ref) & (mins >= eng.PRE_OPEN) & (mins < eng.AH_CLOSE)]
         if day.empty:
-            self.title.setText(f"{res.ticker}: no bars for {ref}")
+            self.clear(f"{res.ticker}: no bars for {ref}")
             return
-        x = np.arange(len(day))
         dm = eng.minutes_of(day.index)
+        reg = (dm >= eng.REG_OPEN) & (dm < eng.REG_CLOSE)
+        reg_all = (mins >= eng.REG_OPEN) & (mins < eng.REG_CLOSE)
+        ind = df[((dates < ref) & reg_all) | ((dates == ref) & (mins >= eng.PRE_OPEN) & (mins < eng.AH_CLOSE))]
+        vwaps = []
+        for mask in ((dm < eng.REG_OPEN), reg):
+            seg = day[mask]
+            vw = eng.vwap_series(seg) if not seg.empty else None
+            vwaps.append((mask, None if vw is None else vw.to_numpy()))
+        cd = {"day": day, "shade": [dm < eng.REG_OPEN, dm >= eng.REG_CLOSE],
+              "ema_fast": eng.ema(ind["Close"], eng.EMA_FAST).reindex(day.index).to_numpy(),
+              "ema_slow": eng.ema(ind["Close"], eng.EMA_SLOW).reindex(day.index).to_numpy(),
+              "vwap": vwaps, "orb": (reg & (dm < eng.REG_OPEN + eng.ORB_MINUTES), reg),
+              "prev_close": bl.prev_close, "date_label": f"{ref:%a %b %d}", "currency": "$"}
+        self.render(res, cd, name)
+
+    def render(self, res, cd, name=""):
+        """Draw candles, EMAs, VWAP, opening range, previous close and volume."""
+        self.price.clear()
+        self.vol.clear()
+        day = cd["day"]
+        if day is None or day.empty:
+            self.clear(f"{res.ticker}: no bars yet")
+            return
+        cur = cd.get("currency", "$")
+        x = np.arange(len(day))
         labels = list(day.index.strftime("%H:%M"))
         self.ax_price.labels = labels
         self.ax_vol.labels = labels
 
-        # Session shading (pre-market / after-hours)
-        reg_mask = (dm >= eng.REG_OPEN) & (dm < eng.REG_CLOSE)
-        for mask in ((dm < eng.REG_OPEN), (dm >= eng.REG_CLOSE)):
+        for mask in cd["shade"]:                    # outside the main session
             if mask.any():
                 xs = x[mask]
                 region = pg.LinearRegionItem(values=(xs[0] - 0.5, xs[-1] + 0.5), movable=False,
@@ -565,54 +620,38 @@ class ChartWidget(QWidget):
 
         o, h, lo, c, v = (day[k].to_numpy() for k in ("Open", "High", "Low", "Close", "Volume"))
         self.price.addItem(CandlestickItem(list(zip(x, o, h, lo, c))))
-
-        # EMAs computed on the same series the engine uses
-        reg_all = (mins >= eng.REG_OPEN) & (mins < eng.REG_CLOSE)
-        ind = df[((dates < ref) & reg_all) | ((dates == ref) & (mins >= eng.PRE_OPEN) & (mins < eng.AH_CLOSE))]
-        ef = eng.ema(ind["Close"], eng.EMA_FAST).reindex(day.index).to_numpy()
-        es = eng.ema(ind["Close"], eng.EMA_SLOW).reindex(day.index).to_numpy()
-        self.price.plot(x, ef, pen=pg.mkPen(th.BLUE, width=1.6), name=f"EMA {eng.EMA_FAST}")
-        self.price.plot(x, es, pen=pg.mkPen(th.PURPLE, width=1.6), name=f"EMA {eng.EMA_SLOW}")
-
-        # VWAP (anchored at 4:00 for pre-market, reset at 9:30)
+        self.price.plot(x, cd["ema_fast"], pen=pg.mkPen(th.BLUE, width=1.6), name=f"EMA {eng.EMA_FAST}")
+        self.price.plot(x, cd["ema_slow"], pen=pg.mkPen(th.PURPLE, width=1.6), name=f"EMA {eng.EMA_SLOW}")
         first = True
-        for mask in ((dm < eng.REG_OPEN), reg_mask):
-            seg = day[mask]
-            vw = eng.vwap_series(seg) if not seg.empty else None
-            if vw is not None:
-                self.price.plot(x[mask], vw.to_numpy(), pen=pg.mkPen(th.PINK, width=2.4),
+        for mask, values in cd["vwap"]:
+            if values is not None and mask.any():
+                self.price.plot(x[mask], values, pen=pg.mkPen(th.PINK, width=2.4),
                                 name="VWAP" if first else None)
                 first = False
-
-        # Opening range
-        if reg_mask.any():
-            orb_mask = reg_mask & (dm < eng.REG_OPEN + eng.ORB_MINUTES)
-            if orb_mask.any() and (reg_mask & ~orb_mask).any():
-                orh, orl = h[orb_mask].max(), lo[orb_mask].min()
-                x0, x1 = x[orb_mask][0], x[reg_mask][-1]
-                dash = pg.mkPen(th.CREAM_DIM, width=1.2, style=Qt.PenStyle.DashLine)
-                self.price.plot([x0, x1], [orh, orh], pen=dash, name="Opening range")
-                self.price.plot([x0, x1], [orl, orl], pen=dash)
-
-        if np.isfinite(bl.prev_close):
-            line = pg.InfiniteLine(pos=bl.prev_close, angle=0,
-                                   pen=pg.mkPen(th.GOLD, width=1.6, style=Qt.PenStyle.DashLine))
-            self.price.addItem(line)
-            tag = pg.TextItem(f" Prev close ${bl.prev_close:,.2f} ", color="#2a1a10",
+        orb_mask, session_mask = cd["orb"]
+        if orb_mask.any() and (session_mask & ~orb_mask).any():
+            orh, orl = h[orb_mask].max(), lo[orb_mask].min()
+            x0, x1 = x[orb_mask][0], x[session_mask][-1]
+            dash = pg.mkPen(th.CREAM_DIM, width=1.2, style=Qt.PenStyle.DashLine)
+            self.price.plot([x0, x1], [orh, orh], pen=dash, name="Opening range")
+            self.price.plot([x0, x1], [orl, orl], pen=dash)
+        pc = cd["prev_close"]
+        if pc is not None and np.isfinite(pc):
+            self.price.addItem(pg.InfiniteLine(pos=pc, angle=0,
+                                               pen=pg.mkPen(th.GOLD, width=1.6, style=Qt.PenStyle.DashLine)))
+            tag = pg.TextItem(f" Prev close {cur}{fmt_price_for(res, pc)} ", color="#2a1a10",
                               fill=pg.mkBrush(th.GOLD), anchor=(1, 1.15))
             tag.setFont(th.font(8.5, QFont.Weight.Black))
-            tag.setPos(x[-1], bl.prev_close)
+            tag.setPos(x[-1], pc)
             self.price.addItem(tag)
 
         brushes = [pg.mkBrush(111, 227, 176, 160) if cc >= oo else pg.mkBrush(255, 111, 145, 160)
                    for oo, cc in zip(o, c)]
         self.vol.addItem(pg.BarGraphItem(x=x, height=v, width=0.7, brushes=brushes, pen=pg.mkPen(None)))
-
         self.price.setXRange(-1, len(x), padding=0.01)
-        ymin = float(np.nanmin(np.r_[lo, o, c]))
-        ymax = float(np.nanmax(np.r_[h, o, c]))
-        if np.isfinite(bl.prev_close):
-            ymin, ymax = min(ymin, bl.prev_close), max(ymax, bl.prev_close)
+        ymin, ymax = float(np.nanmin(np.r_[lo, o, c])), float(np.nanmax(np.r_[h, o, c]))
+        if pc is not None and np.isfinite(pc):
+            ymin, ymax = min(ymin, pc), max(ymax, pc)
         pad = (ymax - ymin) * 0.05 or 0.01
         self.price.setYRange(ymin - pad, ymax + pad, padding=0)
         self.vol.setYRange(0, float(np.nanmax(v)) * 1.1 if np.nanmax(v) > 0 else 1, padding=0)
@@ -621,24 +660,29 @@ class ChartWidget(QWidget):
         col = th.MINT.name() if res.bias == "LONG" else th.PINK.name()
         chg_col = th.MINT.name() if (res.day_chg or 0) >= 0 else th.PINK.name()
         dim = th.CREAM_DIM.name()
+        extra = f" &nbsp;&#183;&nbsp; Move {res.move_atr:+.1f} ATR" if res.move_atr is not None else ""
         self.title.setText(
             f"<span style='font-family:{th.DISPLAY_FONT}; font-size:24px; font-weight:700'>{res.ticker}</span>"
             f" <span style='color:{dim}'>&nbsp;{name if name != res.ticker else ''}</span>"
-            f" &nbsp; <span style='font-family:{th.DISPLAY_FONT}; font-size:20px'>${res.price:,.2f}</span>"
+            f" &nbsp; <span style='font-family:{th.DISPLAY_FONT}; font-size:20px'>{cur}{fmt_price_for(res)}</span>"
             f" <span style='color:{chg_col}; font-size:16px'>&nbsp;{fmt_pct(res.day_chg)}</span>"
             f" &nbsp; <span style='color:{col}'>Score {res.score} {res.bias}</span>"
-            f"<br><span style='color:{dim}'>Vol {fmt_volume(res.volume)} &nbsp;&#183;&nbsp; RVOL {rv}"
-            f" &nbsp;&#183;&nbsp; {ref:%a %b %d} &nbsp;&#183;&nbsp; "
-            f"{', '.join(f for f in res.flags if not f.startswith(('NEWS', 'Float', 'Ultra-low float')))}</span>"
+            f"<br><span style='color:{dim}'>Vol {fmt_volume(res.volume)} &nbsp;&#183;&nbsp; RVOL {rv}{extra}"
+            f" &nbsp;&#183;&nbsp; {cd['date_label']} &nbsp;&#183;&nbsp; "
+            f"{', '.join(f for f in res.flags if not f.startswith(('NEWS', 'Float', 'Ultra-low float', 'Move')))}</span>"
             + self._pillar_line(res))
 
     def _pillar_line(self, res):
         if res.pillars is None:
             return ""
         col = th.MINT.name() if res.pillars == 5 else th.PINK.name()
+        if res.asset == "future":
+            exp = "n/a" if res.vol_expansion is None else f"{res.vol_expansion:.2f}x"
+            detail = f"Move {res.move_atr or 0:+.1f} ATR &nbsp;&#183;&nbsp; Range {exp} (5-day vs 20-day)"
+        else:
+            detail = f"Float {eng.fmt_shares(res.float_shares)}{'*' if res.float_estimated else ''}"
         line = (f"<br><span style='color:{col}'><b>{res.pillars}/5 pillars</b></span>"
-                f"<span style='color:{th.CREAM_DIM.name()}'> &nbsp;&#183;&nbsp; Float "
-                f"{eng.fmt_shares(res.float_shares)}{'*' if res.float_estimated else ''}</span>")
+                f"<span style='color:{th.CREAM_DIM.name()}'> &nbsp;&#183;&nbsp; {detail}</span>")
         if res.news_title:
             esc = res.news_title.replace("&", "&amp;").replace("<", "&lt;")
             age = res.news_age_h or 0
@@ -696,6 +740,17 @@ SETTINGS_SPEC = {
         ("PILLAR_MAX_FLOAT", "5. Max float (shares)", "int", 100_000, 2_000_000_000, 1_000_000),
         ("PILLAR_IDEAL_FLOAT", "5. Ideal float (shares)", "int", 100_000, 2_000_000_000, 1_000_000),
         ("PILLAR_ALERT_MIN", "Alert when pillars met reach", "int", 1, 5, 1),
+    ],
+    "Futures": [
+        ("FUTURES_ENABLED", "Scan futures every refresh (Futures tab)", "bool"),
+        ("PUSH_FUTURES", "Push futures alerts to my phone", "bool"),
+        ("FUT_MIN_AVG_VOLUME", "1. Liquid: min contracts a day", "int", 0, 10_000_000, 5_000),
+        ("FUT_MIN_MOVE_ATR", "2. Big move: min ATRs today", "float", 0.1, 10, 0.1, 1),
+        ("FUT_MIN_RVOL", "3. Min relative volume (x)", "float", 0.5, 50, 0.5, 1),
+        ("FUT_NEWS_HOURS", "4. News counts if within (hours)", "int", 1, 168, 1),
+        ("FUT_EXPANSION", "5. Vol expanding: min 5-day / 20-day range", "float", 0.5, 5, 0.05, 2),
+        ("FUT_ALERT_MIN", "Alert when pillars met reach", "int", 1, 5, 1),
+        ("FUT_SYMBOLS", "Contracts (Yahoo symbols, comma separated)", "str"),
     ],
     "Market scan": [
         ("MARKET_TOP_N", "Deep-analyze the top N market movers", "int", 10, 300, 10),
@@ -777,6 +832,16 @@ class SettingsDialog(QDialog):
                     "ideally under 10M). Float and news come from Yahoo; a * after a float means only "
                     "shares outstanding was available. Switch strategies with the toggle on the main "
                     "window.")
+                info.setWordWrap(True)
+                info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
+                form.addRow(info)
+            if tab_name == "Futures":
+                info = QLabel(
+                    "5 Pillars adapted for futures (futures have no float or $2-$20 band): 1. liquid, "
+                    "2. a big move measured in average daily ranges (ATR), up or down, 3. relative volume "
+                    "for this time of the Globex session (6 PM-5 PM ET), 4. a news headline, 5. volatility "
+                    "expanding. Data is Yahoo's continuous front-month contract (e.g. CL=F). Futures "
+                    "alerts only fire on live data while Globex is open.")
                 info.setWordWrap(True)
                 info.setStyleSheet(f"color:{th.CREAM_DIM.name()};")
                 form.addRow(info)
@@ -865,6 +930,8 @@ class SettingsDialog(QDialog):
             problems.append("Alpaca needs both an API key and secret.")
         if v["UPDATE_REPO"] and not upd.valid_repo(v["UPDATE_REPO"]):
             problems.append("Update source must look like owner/repo.")
+        if not re.fullmatch(r"[A-Za-z0-9=.^\-,;\s]+", v["FUT_SYMBOLS"] or "x"):
+            problems.append("Futures contracts must be Yahoo symbols like CL=F, separated by commas.")
         if v["PROVIDER"] == "polygon" and not v["POLYGON_API_KEY"]:
             problems.append("Polygon needs an API key.")
         if problems:
@@ -1071,6 +1138,10 @@ class MainWindow(QMainWindow):
         apply_to_engine(self.settings)
 
         self.results, self.stats = [], {}
+        self.fut_results, self.fut_stats = [], {}
+        self.prev_fut_alerts, self.new_stock_alerts, self.new_fut_alerts = set(), set(), set()
+        self.fut_pending = False
+        self.fut_error = ""
         self.prev_alerts, self.new_alerts = set(), set()
         self.push_sent = {}
         self.busy = False
@@ -1081,7 +1152,7 @@ class MainWindow(QMainWindow):
         self.next_scan_at = time.monotonic()
         self.selected_ticker = None
         self.last_error = ""
-        self.names = {}
+        self.names = dict(fut.FUTURES_NAMES)
         self.update_info = None
         self.update_path = None
         self.downloading = False
@@ -1095,6 +1166,7 @@ class MainWindow(QMainWindow):
         self.request_scan.connect(self.worker.run)
         self.worker.finished.connect(self.on_scan_done)
         self.worker.failed.connect(self.on_scan_failed)
+        self.worker.futures_done.connect(self.on_futures_done)
         self.thread.start()
         self.build_scanner()
 
@@ -1134,6 +1206,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "fundamentals"):
             self.fundamentals = eng.Fundamentals(str(DATA_DIR / "fundamentals_cache.json"))
         self.scanner = eng.Scanner(self.provider, list(self.settings["WATCHLIST"]), self.fundamentals)
+        if not hasattr(self, "futures_scanner"):
+            self.futures_scanner = fut.FuturesScanner(self.fundamentals)
         self.worker.scanner = self.scanner
         self.sync_worker()
 
@@ -1141,6 +1215,7 @@ class MainWindow(QMainWindow):
         self.worker.universe = self.settings["UNIVERSE"]
         self.worker.watchlist = list(self.settings["WATCHLIST"])
         self.worker.include_watchlist = self.settings["MARKET_INCLUDE_WATCHLIST"]
+        self.worker.futures = self.futures_scanner if self.settings["FUTURES_ENABLED"] else None
 
     def _build_ui(self):
         root = th.SprinkleBackground()
@@ -1155,6 +1230,10 @@ class MainWindow(QMainWindow):
         # control row: segmented universe toggle, pill buttons, session pill
         row = QHBoxLayout()
         row.setSpacing(8)
+        self.asset_toggle = th.Segmented([("Stocks", "stocks"), ("Futures", "futures")], self.settings["ASSET"])
+        self.asset_toggle.changed.connect(self.on_asset_changed)
+        row.addWidget(self.asset_toggle)
+        row.addSpacing(6)
         self.universe_toggle = th.Segmented([("Entire market", "market"), ("My watchlist", "watchlist")],
                                             self.settings["UNIVERSE"])
         self.universe_toggle.changed.connect(self.on_universe_changed)
@@ -1305,6 +1384,7 @@ class MainWindow(QMainWindow):
             return
         self.busy = True
         self.sync_worker()
+        self.fut_pending = self.worker.futures is not None
         if self.settings["UNIVERSE"] == "market":
             self.status_lbl.setText("Searching the entire market for movers, then analyzing the top ones...")
         else:
@@ -1321,9 +1401,12 @@ class MainWindow(QMainWindow):
         with self.provider.lock:                 # free memory for tickers no longer scanned
             for t in [t for t in self.provider.cache if t not in keep]:
                 del self.provider.cache[t]
+        if not self.settings["FUTURES_ENABLED"]:
+            self.fut_results, self.fut_stats, self.new_fut_alerts = [], {}, set()
         current = {r.alert_key for r in results if not r.error and r.alert}
-        self.new_alerts = current - self.prev_alerts
+        self.new_stock_alerts = current - self.prev_alerts
         self.prev_alerts = current
+        self.new_alerts = self.new_stock_alerts | self.new_fut_alerts
         if stats["rate_limited"] and stats["rate_limited"] >= max(3, stats["scanned"] // 4):
             self.backoff = min(self.backoff * 2, 8)
         else:
@@ -1331,12 +1414,33 @@ class MainWindow(QMainWindow):
         self.next_scan_at = time.monotonic() + self.settings["REFRESH_SECONDS"] * self.backoff
         self.last_error = ""
         self.refresh_table()
-        if self.new_alerts:
-            self.handle_alerts(stats)
+        if self.new_stock_alerts:
+            self.handle_alerts(stats, self.new_stock_alerts)
+        self.busy = self.fut_pending                  # still busy until futures finish
         if self.pending_rebuild:
             self.pending_rebuild = False
             self.build_scanner()
             self.next_scan_at = time.monotonic()
+        self.update_status()
+
+    @Slot(list, dict)
+    def on_futures_done(self, results, fstats):
+        self.fut_pending = False
+        self.busy = False
+        if fstats.get("error"):
+            self.fut_error = fstats["error"]
+        else:
+            self.fut_error = ""
+            self.fut_results, self.fut_stats = results, fstats
+            current = {r.alert_key for r in results if not r.error and r.alert}
+            self.new_fut_alerts = current - self.prev_fut_alerts
+            self.prev_fut_alerts = current
+            self.new_alerts = self.new_stock_alerts | self.new_fut_alerts
+            if self.futures_tab():
+                self.refresh_table()
+            if self.new_fut_alerts:
+                self.handle_alerts(self.stats or {"session": eng.market_session(datetime.now(eng.ET))},
+                                   self.new_fut_alerts)
         self.update_status()
 
     @Slot(str)
@@ -1349,52 +1453,70 @@ class MainWindow(QMainWindow):
             self.build_scanner()
         self.update_status()
 
-    def handle_alerts(self, stats):
-        session = stats["session"]
-        by_key = {r.alert_key: r for r in self.results if not r.error}
-        alerts = [by_key[k] for k in sorted(self.new_alerts) if k in by_key]
+    def alert_line(self, r):
+        rv = "n/a" if r.rvol is None else f"{r.rvol:.1f}x"
+        news = f"  NEWS: {r.news_title[:80]}" if r.pillar_checks.get("news") else ""
+        if r.asset == "future":
+            return (f"{r.ticker} {self.names.get(r.ticker, '')} {r.pillars}/5 pillars {r.bias}  "
+                    f"{fmt_price_for(r)} {fmt_pct(r.day_chg)}  move {r.move_atr or 0:+.1f} ATR  RVOL {rv}  "
+                    f"setup {r.score}/10{news}")
+        if r.pillars is not None:
+            return (f"{r.ticker} {r.pillars}/5 pillars  ${r.price:,.2f} {fmt_pct(r.day_chg)}  "
+                    f"RVOL {rv}  ATR {r.atr_pct or 0:.0f}%  float {eng.fmt_shares(r.float_shares)}  "
+                    f"setup {r.score}/10{news}")
+        return (f"{r.ticker} {r.bias} {r.score}/10  vol {fmt_volume(r.volume)}  ${r.price:,.2f} "
+                f"{fmt_pct(r.day_chg)}  RVOL {rv}  {', '.join(r.flags[:3])}")
+
+    def handle_alerts(self, stats, keys):
+        session = stats.get("session") or eng.market_session(datetime.now(eng.ET))
+        by_key = {r.alert_key: r for r in list(self.results) + list(self.fut_results) if not r.error}
+        alerts = [by_key[k] for k in sorted(keys, key=str) if k in by_key]
         alerts.sort(key=lambda r: (-(r.pillars or 0), -r.score))
+        if not alerts:
+            return
         if self.settings["SOUND"]:
             play_alert_sound()
-        lines = []
-        for r in alerts:
-            rv = "n/a" if r.rvol is None else f"{r.rvol:.1f}x"
-            if r.pillars is not None:
-                news = f"  NEWS: {r.news_title[:80]}" if r.pillar_checks.get("news") else ""
-                lines.append(f"{r.ticker} {r.pillars}/5 pillars  ${r.price:,.2f} {fmt_pct(r.day_chg)}  "
-                             f"RVOL {rv}  ATR {r.atr_pct or 0:.0f}%  float {eng.fmt_shares(r.float_shares)}  "
-                             f"setup {r.score}/10{news}")
-            else:
-                lines.append(f"{r.ticker} {r.bias} {r.score}/10  vol {fmt_volume(r.volume)}  ${r.price:,.2f} "
-                             f"{fmt_pct(r.day_chg)}  RVOL {rv}  {', '.join(r.flags[:3])}")
+        lines = {id(r): self.alert_line(r) for r in alerts}
         if self.settings["DESKTOP_POPUPS"] and self.tray.isVisible():
-            self.tray.showMessage(f"{len(alerts)} new setup(s)", "\n".join(lines[:5]),
+            self.tray.showMessage(f"{len(alerts)} new setup(s)", "\n".join(lines[id(r)] for r in alerts[:5]),
                                   QSystemTrayIcon.MessageIcon.Information, 8000)
-        if session == "CLOSED":
-            return                                   # don't log or push stale weekend data
-        self.log_history(alerts, stats)
-        allowed = {"PRE-MARKET": self.settings["PUSH_PRE"], "MARKET OPEN": self.settings["PUSH_OPEN"],
-                   "AFTER-HOURS": self.settings["PUSH_AFTER"]}.get(session, False)
-        if not (self.settings["NTFY_ENABLED"] and allowed):
+        # stocks: nothing logged/pushed while the stock market is closed (stale data)
+        stock_ok = session != "CLOSED"
+        stock_push = {"PRE-MARKET": self.settings["PUSH_PRE"], "MARKET OPEN": self.settings["PUSH_OPEN"],
+                      "AFTER-HOURS": self.settings["PUSH_AFTER"]}.get(session, False)
+        # futures: alerts only exist on live data while Globex is open
+        to_log, to_push = [], []
+        for r in alerts:
+            if r.asset == "future":
+                to_log.append(r)
+                if self.settings["PUSH_FUTURES"]:
+                    to_push.append(r)
+            elif stock_ok:
+                to_log.append(r)
+                if stock_push:
+                    to_push.append(r)
+        if to_log:
+            self.log_history(to_log, stats)
+        if not (self.settings["NTFY_ENABLED"] and to_push):
             return
         now = time.time()
         cool = self.settings["PUSH_COOLDOWN_MIN"] * 60
-        to_push = []
-        for r, line in zip(alerts, lines):
-            key = (r.ticker, r.bias)
-            if now - self.push_sent.get(key, 0) >= cool:
-                self.push_sent[key] = now
-                to_push.append((r, line))
-        if not to_push:
+        fresh = []
+        for r in to_push:
+            if now - self.push_sent.get(r.alert_key, 0) >= cool:
+                self.push_sent[r.alert_key] = now
+                fresh.append(r)
+        if not fresh:
             return
-        if len(to_push) == 1:
-            r = to_push[0][0]
-            title = f"{r.ticker} {r.bias} setup - score {r.score}"
+        if len(fresh) == 1:
+            r = fresh[0]
+            kind = "futures " if r.asset == "future" else ""
+            title = f"{r.ticker} {kind}{r.bias} setup - score {r.score}"
         else:
-            title = f"{len(to_push)} new setups ({session.title()})"
-        tags = "chart_with_upwards_trend" if to_push[0][0].bias == "LONG" else "chart_with_downwards_trend"
+            title = f"{len(fresh)} new setups"
+        tags = "chart_with_upwards_trend" if fresh[0].bias == "LONG" else "chart_with_downwards_trend"
         send_push(self.settings["NTFY_SERVER"], self.settings["NTFY_TOPIC"], title,
-                  "\n".join(line for _, line in to_push), tags=tags)
+                  "\n".join(lines[id(r)] for r in fresh), tags=tags)
 
     def log_history(self, alerts, stats):
         if HISTORY_FILE.exists():                   # older layout -> keep it, start a new file
@@ -1415,7 +1537,8 @@ class MainWindow(QMainWindow):
                 for r in alerts:
                     w.writerow({
                         "time_et": f"{stats['when']:%Y-%m-%d %H:%M:%S}", "session": stats["session"],
-                        "strategy": "5 pillars" if r.pillars is not None else "classic",
+                        "strategy": ("futures 5 pillars" if r.asset == "future" else
+                                     "5 pillars" if r.pillars is not None else "classic"),
                         "ticker": r.ticker, "pillars": "" if r.pillars is None else r.pillars,
                         "bias": r.bias, "score": r.score,
                         "float": "" if r.float_shares is None else f"{r.float_shares:.0f}",
@@ -1432,6 +1555,8 @@ class MainWindow(QMainWindow):
 
     # ---------- table / chart ----------
     def refresh_table(self):
+        if self.futures_tab():
+            return self.refresh_futures_table()
         good = [r for r in self.results if not r.error]
         pillars = self.settings["STRATEGY"] == "pillars"
         key = ((lambda r: (-(r.pillars or 0), -heat(r), -r.score)) if pillars
@@ -1447,6 +1572,25 @@ class MainWindow(QMainWindow):
             self.count_lbl.setText(f"{full} at 5/5  \u00b7  {len(passed)} movers" if passed else "no movers yet")
         else:
             self.count_lbl.setText(f"{len(passed)} fresh" if passed else "nothing fresh yet")
+        if self.selected_ticker:
+            for i, (_, r) in enumerate(self.model.rows):
+                if r.ticker == self.selected_ticker:
+                    idx = self.proxy.mapFromSource(self.model.index(i, 0))
+                    if idx.isValid():
+                        self.table.selectRow(idx.row())
+                    self.show_chart(r)
+                    break
+
+    def refresh_futures_table(self):
+        good = [r for r in self.fut_results if not r.error]
+        key = lambda r: (-(r.pillars or 0), -abs(r.move_atr or 0), -r.score)  # noqa: E731
+        liquid = sorted([r for r in good if r.passed], key=key)
+        rows = liquid + (sorted([r for r in good if not r.passed], key=key) if self.show_failed.isChecked() else [])
+        self.model.set_rows(list(enumerate(rows, 1)), self.new_alerts, eng.ALERT_SCORE, self.names)
+        self.apply_strategy_view()
+        full = sum(1 for r in liquid if r.pillars >= 5)
+        self.count_lbl.setText(f"{full} at 5/5  \u00b7  {len(liquid)} contracts" if liquid else
+                               ("waiting for first futures scan" if not self.fut_stats else "no data yet"))
         if self.selected_ticker:
             for i, (_, r) in enumerate(self.model.rows):
                 if r.ticker == self.selected_ticker:
@@ -1473,6 +1617,13 @@ class MainWindow(QMainWindow):
 
     def show_chart(self, r):
         try:
+            if r.asset == "future":
+                cd = self.futures_scanner.chart(r.ticker)
+                if cd is None:
+                    self.chart.clear(f"{r.ticker}: no chart data yet")
+                else:
+                    self.chart.render(r, cd, self.names.get(r.ticker, ""))
+                return
             self.chart.show_ticker(r, self.provider.bars(r.ticker), self.scanner.baselines.get(r.ticker),
                                    self.names.get(r.ticker, ""))
         except Exception as exc:  # noqa: BLE001
@@ -1483,7 +1634,11 @@ class MainWindow(QMainWindow):
     def tick(self):
         now = datetime.now(eng.ET)
         session = eng.market_session(now)
-        self.session_lbl.setText(f"<span style='color:{th.SESSION_DOTS[session]}'>&#9679;</span>&nbsp; {session}")
+        if self.futures_tab():
+            gs = fut.globex_status(now)
+            self.session_lbl.setText(f"<span style='color:{th.SESSION_DOTS.get(gs, '#ffd166')}'>&#9679;</span>&nbsp; {gs}")
+        else:
+            self.session_lbl.setText(f"<span style='color:{th.SESSION_DOTS[session]}'>&#9679;</span>&nbsp; {session}")
         self.clock_lbl.setText(f"{now:%a %b %d  %H:%M:%S} ET")
         if session == "CLOSED":
             self.maybe_auto_install(session)
@@ -1510,24 +1665,57 @@ class MainWindow(QMainWindow):
                 parts.append(f"rate limited: refresh slowed x{self.backoff}")
             if self.scanner.dropped:
                 parts.append("skipping (no data): " + ", ".join(sorted(self.scanner.dropped)))
+            fs = self.fut_stats
+            if fs:
+                parts.append(f"futures: {fs['ok']}/{fs['scanned']} contracts, {fs['duration']:.1f}s, {fs['status'].lower()}")
+            if self.fut_pending:
+                parts.append("futures: scanning...")
+            if self.fut_error:
+                parts.append(f"futures scan failed: {self.fut_error}")
         if self.last_error:
             parts.append(f"last scan failed: {self.last_error}")
-        if self.busy:
+        if self.busy and not (self.fut_pending and self.stats):
             return
         self.status_lbl.setText("   |   ".join(parts))
 
     # ---------- actions ----------
+    def futures_tab(self):
+        return self.settings["ASSET"] == "futures"
+
     def apply_strategy_view(self):
-        pillars = self.settings["STRATEGY"] == "pillars"
-        self.card_title.setText("5 Pillars movers" if pillars else "Today's freshest setups")
+        futures = self.futures_tab()
+        pillars = futures or self.settings["STRATEGY"] == "pillars"
+        if futures:
+            self.card_title.setText("Futures 5 Pillars")
+        else:
+            self.card_title.setText("5 Pillars movers" if pillars else "Today's freshest setups")
         self.table.setColumnHidden(C_PILL, not pillars)
-        self.table.setColumnHidden(C_FLOAT, not pillars)
+        self.table.setColumnHidden(C_FLOAT, futures or not pillars)
+        self.table.setColumnHidden(C_MOVE, not futures)
+        self.universe_toggle.setVisible(not futures)
+        self.strategy_toggle.setVisible(not futures)
+
+    def on_asset_changed(self, value):
+        if value == self.settings["ASSET"]:
+            return
+        self.settings["ASSET"] = value
+        save_settings(self.settings)
+        if value in self.asset_toggle.buttons:
+            self.asset_toggle.buttons[value].setChecked(True)
+        self.selected_ticker = None
+        self.chart.clear()
+        self.refresh_table()
+        self.tick()
+        if value == "futures" and not self.settings["FUTURES_ENABLED"]:
+            self.count_lbl.setText("futures scanning is off (Settings > Futures)")
 
     def on_strategy_changed(self, value):
         if value == self.settings["STRATEGY"]:
             return
         self.settings["STRATEGY"] = value
         save_settings(self.settings)
+        if value in self.strategy_toggle.buttons:
+            self.strategy_toggle.buttons[value].setChecked(True)
         apply_to_engine(self.settings)
         self.prev_alerts = set()
         self.results = []
@@ -1667,8 +1855,8 @@ class MainWindow(QMainWindow):
     def save_state(self):
         try:
             with open(STATE_FILE, "w", encoding="utf-8") as fh:
-                json.dump({"saved": time.time(), "prev_alerts": sorted(self.prev_alerts),
-                           "push_sent": [[t, b, ts] for (t, b), ts in self.push_sent.items()]}, fh)
+                json.dump({"saved": time.time(), "prev_alerts": sorted(self.prev_alerts | self.prev_fut_alerts, key=str),
+                           "push_sent": [[list(k), ts] for k, ts in self.push_sent.items()]}, fh)
         except OSError as exc:
             eng.log.warning("could not save state: %s", exc)
 
@@ -1681,8 +1869,16 @@ class MainWindow(QMainWindow):
             return
         if time.time() - float(st.get("saved", 0)) > 3600:
             return                                       # too old to matter
-        self.prev_alerts = {tuple(x) for x in st.get("prev_alerts", [])}
-        self.push_sent = {(t, b): float(ts) for t, b, ts in st.get("push_sent", [])}
+        keys = {tuple(x) for x in st.get("prev_alerts", [])}
+        self.prev_alerts = {k for k in keys if len(k) == 2}
+        self.prev_fut_alerts = {k for k in keys if len(k) == 3}
+        self.push_sent = {}
+        for item in st.get("push_sent", []):
+            try:
+                key, ts = (item[0], item[1]) if isinstance(item[0], list) else (item[:2], item[2])
+                self.push_sent[tuple(key)] = float(ts)
+            except (TypeError, ValueError, IndexError):
+                pass
 
     def toggle_pause(self):
         self.running = not self.running

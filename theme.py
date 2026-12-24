@@ -40,7 +40,8 @@ FROSTINGS = [QColor("#ff8fc0"), QColor("#7ee8c0"), QColor("#8fbaff"), QColor("#c
 SPRINKLES = [QColor("#ff8fc0"), QColor("#7fb2ff"), QColor("#ffd36e"), QColor("#7ee8c0"),
              QColor("#c9a2ff"), QColor("#fff2e4")]
 SESSION_DOTS = {"PRE-MARKET": "#ffd166", "MARKET OPEN": "#6fe3b0",
-                "AFTER-HOURS": "#c39bff", "CLOSED": "#ff6f91"}
+                "AFTER-HOURS": "#c39bff", "CLOSED": "#ff6f91",
+                "GLOBEX OPEN": "#6fe3b0", "DAILY BREAK": "#ffd166", "GLOBEX CLOSED": "#ff6f91"}
 
 DISPLAY_FONT = "Fredoka"
 BODY_FONT = "Nunito"
